@@ -49,8 +49,6 @@ void netfreedom_byedpi_stop(void)
     pthread_mutex_lock(&g_byedpi_lock);
     if (server_fd > 0) {
         shutdown(server_fd, SHUT_RDWR);
-        close(server_fd);
-        server_fd = -1;
     }
     pthread_mutex_unlock(&g_byedpi_lock);
 }
