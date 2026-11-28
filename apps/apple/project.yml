@@ -52,7 +52,6 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: org.netfreedom.app.PacketTunnel
         INFOPLIST_FILE: PacketTunnel/Info.plist
         CODE_SIGN_ENTITLEMENTS: PacketTunnel/PacketTunnel.entitlements
-        SWIFT_OBJC_BRIDGING_HEADER: PacketTunnel/HevTunnelBridge.h
         TARGETED_DEVICE_FAMILY: "1,2"
         SKIP_INSTALL: YES
         OTHER_LDFLAGS: "$(inherited) -lc++"

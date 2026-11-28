@@ -13,30 +13,30 @@ public enum ConnectionState: String {
 
 public enum AppleOperatingMode: String, CaseIterable, Identifiable {
     case autoPilot = "auto_pilot"
-    case stealthTunnel = "stealth_tunnel"
     case dpiDesync = "dpi_desync"
-    case warpShield = "warp_shield"
     case hybridShield = "hybrid_shield"
+    case stealthTunnel = "stealth_tunnel"
+    case warpShield = "warp_shield"
 
     public var id: String { rawValue }
 
     public var title: String {
         switch self {
         case .autoPilot: return "Auto-Pilot"
-        case .stealthTunnel: return "Stealth Tunnel (TCP 443)"
         case .dpiDesync: return "ByeDPI Desync"
+        case .hybridShield: return "Hybrid Desync"
+        case .stealthTunnel: return "Stealth Tunnel (TCP 443)"
         case .warpShield: return "WARP Privacy Shield"
-        case .hybridShield: return "Hybrid Shield"
         }
     }
 
     public var subtitle: String {
         switch self {
-        case .autoPilot: return "Adaptive network bypass for campus & ISP filters"
-        case .stealthTunnel: return "Encrypted VLESS over TCP 443 for hostile Wi-Fi"
+        case .autoPilot: return "Adaptive ByeDPI + HevSocks5Tunnel bypass"
         case .dpiDesync: return "Local TCP/TLS SNI packet fragmentation"
-        case .warpShield: return "WireGuard encrypted Anycast relay"
-        case .hybridShield: return "Chained SNI desynchronization with encrypted relay"
+        case .hybridShield: return "Aggressive SNI split + TLS record disorder"
+        case .stealthTunnel: return "Uses ByeDPI fallback on iOS until Libbox is bundled"
+        case .warpShield: return "Uses ByeDPI fallback on iOS until Libbox is bundled"
         }
     }
 }
@@ -47,12 +47,21 @@ public class TunnelManager: ObservableObject {
 
     @Published public var state: ConnectionState = .disconnected
     @Published public var selectedMode: AppleOperatingMode = .autoPilot
+    @Published public var activeResolvedMode: String? = nil
     @Published public var latencyMs: Double = 0.0
+    @Published public var downloadBytesPerSec: UInt64 = 0
+    @Published public var uploadBytesPerSec: UInt64 = 0
     @Published public var publicIp: String = "Detecting..."
     @Published public var colo: String = "Detecting..."
     @Published public var lastError: String? = nil
 
     private var providerManager: NETunnelProviderManager?
+    private var pendingReconnect = false
+    private var metricsTimer: Timer?
+    private var prevRxBytes: UInt64 = 0
+    private var prevTxBytes: UInt64 = 0
+    private var prevSampleTime: Date?
+
     private var sharedDefaults: UserDefaults? {
         UserDefaults(suiteName: TunnelManager.appGroupId)
     }
@@ -65,6 +74,16 @@ public class TunnelManager: ObservableObject {
         loadTunnelPreferences()
         observeSystemVpnStatus()
         refreshTelemetry()
+        startMetricsLoop()
+    }
+
+    public func selectMode(_ mode: AppleOperatingMode) {
+        selectedMode = mode
+        sharedDefaults?.set(mode.rawValue, forKey: "netfreedom_selected_mode")
+        if state == .connected || state == .connecting {
+            pendingReconnect = true
+            disconnect()
+        }
     }
 
     public func loadTunnelPreferences(completion: (() -> Void)? = nil) {
@@ -107,6 +126,7 @@ public class TunnelManager: ObservableObject {
 
     public func toggleConnection() {
         if state == .connected || state == .connecting {
+            pendingReconnect = false
             disconnect()
         } else {
             connect()
@@ -187,7 +207,6 @@ public class TunnelManager: ObservableObject {
             manager.saveToPreferences { _ in }
         }
         providerManager?.connection.stopVPNTunnel()
-        state = .disconnected
     }
 
     public func refreshTelemetry() {
@@ -221,6 +240,71 @@ public class TunnelManager: ObservableObject {
                 }
             }
         }.resume()
+    }
+
+    private func startMetricsLoop() {
+        metricsTimer?.invalidate()
+        metricsTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+            self?.sampleInterfaceThroughput()
+            if self?.state == .connected {
+                self?.pollExtensionStatus()
+            }
+        }
+    }
+
+    private func pollExtensionStatus() {
+        guard let session = providerManager?.connection as? NETunnelProviderSession,
+              let msgData = "status".data(using: .utf8) else { return }
+        try? session.sendProviderMessage(msgData) { [weak self] respData in
+            guard let data = respData,
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let mode = obj["mode"] as? String else { return }
+            DispatchQueue.main.async {
+                self?.activeResolvedMode = mode
+            }
+        }
+    }
+
+    private func sampleInterfaceThroughput() {
+        var ifaddr: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifaddr) == 0, let first = ifaddr else { return }
+        defer { freeifaddrs(ifaddr) }
+
+        var totalRx: UInt64 = 0
+        var totalTx: UInt64 = 0
+        var cursor: UnsafeMutablePointer<ifaddrs>? = first
+        while let ptr = cursor {
+            let flags = Int32(ptr.pointee.ifa_flags)
+            let isUp = (flags & IFF_UP) != 0
+            let isLoopback = (flags & IFF_LOOPBACK) != 0
+            if isUp && !isLoopback,
+               let addr = ptr.pointee.ifa_addr,
+               addr.pointee.sa_family == UInt8(AF_LINK),
+               let namePtr = ptr.pointee.ifa_name,
+               let dataPtr = ptr.pointee.ifa_data {
+                let name = String(cString: namePtr)
+                if name.hasPrefix("en") || name.hasPrefix("pdp_ip") {
+                    let ifData = dataPtr.assumingMemoryBound(to: if_data.self).pointee
+                    totalRx &+= UInt64(ifData.ifi_ibytes)
+                    totalTx &+= UInt64(ifData.ifi_obytes)
+                }
+            }
+            cursor = ptr.pointee.ifa_next
+        }
+
+        let now = Date()
+        if let prevTime = prevSampleTime {
+            let dt = now.timeIntervalSince(prevTime)
+            if dt >= 0.25 {
+                let dl = totalRx >= prevRxBytes ? UInt64(Double(totalRx - prevRxBytes) / dt) : 0
+                let ul = totalTx >= prevTxBytes ? UInt64(Double(totalTx - prevTxBytes) / dt) : 0
+                downloadBytesPerSec = dl
+                uploadBytesPerSec = ul
+            }
+        }
+        prevRxBytes = totalRx
+        prevTxBytes = totalTx
+        prevSampleTime = now
     }
 
     public static func measureTcpLatency(host: String, port: UInt16) -> Double? {
@@ -259,6 +343,11 @@ public class TunnelManager: ObservableObject {
             state = .disconnecting
         case .disconnected, .invalid:
             state = .disconnected
+            activeResolvedMode = nil
+            if pendingReconnect {
+                pendingReconnect = false
+                connect()
+            }
         @unknown default:
             break
         }

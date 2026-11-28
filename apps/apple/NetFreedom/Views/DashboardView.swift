@@ -7,15 +7,20 @@ struct DashboardView: View {
         tm.state == .connected
     }
 
+    private func formatSpeed(_ bytesPerSec: UInt64) -> String {
+        let mbps = Double(bytesPerSec) / (1024.0 * 1024.0)
+        return String(format: "%.1f MB/s", mbps)
+    }
+
     var body: some View {
-        VStack(spacing: 24) {
+        VStack(spacing: 20) {
             HStack {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("NetFreedom Universal")
                         .font(.title2)
                         .fontWeight(.bold)
                         .foregroundColor(.white)
-                    Text(tm.selectedMode.title)
+                    Text(tm.activeResolvedMode.map { "\(tm.selectedMode.title) (\($0))" } ?? tm.selectedMode.title)
                         .font(.subheadline)
                         .foregroundColor(.cyan)
                 }
@@ -50,12 +55,12 @@ struct DashboardView: View {
                 ZStack {
                     Circle()
                         .fill(isConnected ? Color.green.opacity(0.2) : Color.cyan.opacity(0.15))
-                        .frame(width: 180, height: 180)
+                        .frame(width: 170, height: 170)
                     Circle()
                         .fill(isConnected ? Color.green : Color.cyan)
-                        .frame(width: 140, height: 140)
+                        .frame(width: 132, height: 132)
                     Image(systemName: "power")
-                        .font(.system(size: 56, weight: .bold))
+                        .font(.system(size: 52, weight: .bold))
                         .foregroundColor(.black)
                 }
             }
@@ -67,17 +72,31 @@ struct DashboardView: View {
 
             Spacer()
 
-            HStack(spacing: 16) {
-                TelemetryCard(
-                    title: "Handshake RTT",
-                    value: tm.latencyMs > 0 ? "\(String(format: "%.1f", tm.latencyMs)) ms" : "Probing...",
-                    icon: "timer"
-                )
-                TelemetryCard(title: "Public IP", value: tm.publicIp, icon: "network")
-                TelemetryCard(title: "Edge Gateway", value: tm.colo, icon: "globe.americas.fill")
+            VStack(spacing: 12) {
+                HStack(spacing: 12) {
+                    TelemetryCard(
+                        title: "Download",
+                        value: formatSpeed(tm.downloadBytesPerSec),
+                        icon: "arrow.down.circle.fill"
+                    )
+                    TelemetryCard(
+                        title: "Upload",
+                        value: formatSpeed(tm.uploadBytesPerSec),
+                        icon: "arrow.up.circle.fill"
+                    )
+                }
+                HStack(spacing: 12) {
+                    TelemetryCard(
+                        title: "Handshake RTT",
+                        value: tm.latencyMs > 0 ? "\(String(format: "%.1f", tm.latencyMs)) ms" : "Probing...",
+                        icon: "timer"
+                    )
+                    TelemetryCard(title: "Public IP", value: tm.publicIp, icon: "network")
+                    TelemetryCard(title: "Gateway", value: tm.colo, icon: "globe.americas.fill")
+                }
             }
             .padding(.horizontal)
-            .padding(.bottom, 20)
+            .padding(.bottom, 16)
         }
         .padding(.top)
         .background(Color(red: 0.06, green: 0.09, blue: 0.16).ignoresSafeArea())
@@ -93,7 +112,7 @@ struct TelemetryCard: View {
     let icon: String
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 6) {
             HStack {
                 Image(systemName: icon)
                     .foregroundColor(.cyan)

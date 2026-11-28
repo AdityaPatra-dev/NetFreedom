@@ -71,13 +71,13 @@ struct SettingsView: View {
 
                     TextField("my-tunnel.workers.dev", text: $workerUrl)
                         .textFieldStyle(.roundedBorder)
-                        .autocapitalization(.none)
-                        .disableAutocorrection(true)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled(true)
 
                     TextField("VLESS UUID (e.g. d342d110-...)", text: $workerUuid)
                         .textFieldStyle(.roundedBorder)
-                        .autocapitalization(.none)
-                        .disableAutocorrection(true)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled(true)
                 }
                 .padding()
                 .background(Color(red: 0.11, green: 0.16, blue: 0.23))

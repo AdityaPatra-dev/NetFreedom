@@ -38,13 +38,7 @@ struct ProfilesView: View {
 
                         if !isSelected {
                             Button(action: {
-                                tm.selectedMode = mode
-                                if tm.state == .connected {
-                                    tm.disconnect()
-                                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-                                        tm.connect()
-                                    }
-                                }
+                                tm.selectMode(mode)
                             }) {
                                 Text("Activate Profile")
                                     .font(.caption)
