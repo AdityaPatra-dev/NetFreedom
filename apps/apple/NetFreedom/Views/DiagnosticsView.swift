@@ -30,9 +30,9 @@ struct DiagnosticsView: View {
                                 Image(systemName: "arrow.clockwise")
                             }
                             Text(isRunning ? "Probing..." : "Run Tests")
+                                .fontWeight(.semibold)
                         }
                         .font(.caption)
-                        .fontWeight(.semibold)
                         .foregroundColor(.black)
                         .padding(.horizontal, 12)
                         .padding(.vertical, 6)
