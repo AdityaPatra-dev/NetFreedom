@@ -9,7 +9,6 @@ struct DashboardView: View {
 
     var body: some View {
         VStack(spacing: 24) {
-            // Header
             HStack {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("NetFreedom Universal")
@@ -31,9 +30,20 @@ struct DashboardView: View {
             }
             .padding(.horizontal)
 
+            if let err = tm.lastError {
+                Text(err)
+                    .font(.caption)
+                    .foregroundColor(.red)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.red.opacity(0.15))
+                    .cornerRadius(8)
+                    .padding(.horizontal)
+            }
+
             Spacer()
 
-            // Power Connect Button
             Button(action: {
                 tm.toggleConnection()
             }) {
@@ -57,9 +67,12 @@ struct DashboardView: View {
 
             Spacer()
 
-            // Telemetry Grid
             HStack(spacing: 16) {
-                TelemetryCard(title: "Handshake RTT", value: "\(String(format: "%.1f", tm.latencyMs)) ms", icon: "timer")
+                TelemetryCard(
+                    title: "Handshake RTT",
+                    value: tm.latencyMs > 0 ? "\(String(format: "%.1f", tm.latencyMs)) ms" : "Probing...",
+                    icon: "timer"
+                )
                 TelemetryCard(title: "Public IP", value: tm.publicIp, icon: "network")
                 TelemetryCard(title: "Edge Gateway", value: tm.colo, icon: "globe.americas.fill")
             }
@@ -68,6 +81,9 @@ struct DashboardView: View {
         }
         .padding(.top)
         .background(Color(red: 0.06, green: 0.09, blue: 0.16).ignoresSafeArea())
+        .onAppear {
+            tm.refreshTelemetry()
+        }
     }
 }
 

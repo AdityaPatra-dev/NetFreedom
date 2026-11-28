@@ -1,11 +1,23 @@
 import SwiftUI
 
 struct SettingsView: View {
-    @AppStorage("netfreedom_killswitch") private var killSwitch = false
-    @AppStorage("netfreedom_dns_provider") private var dnsProvider = "1.1.1.1"
-    @AppStorage("netfreedom_mtu") private var mtu = 1420
-    @AppStorage("netfreedom_worker_url") private var workerUrl = ""
-    @AppStorage("netfreedom_worker_uuid") private var workerUuid = ""
+    @AppStorage("netfreedom_killswitch", store: UserDefaults(suiteName: TunnelManager.appGroupId))
+    private var killSwitch = false
+
+    @AppStorage("netfreedom_allow_lan", store: UserDefaults(suiteName: TunnelManager.appGroupId))
+    private var allowLan = true
+
+    @AppStorage("netfreedom_dns_provider", store: UserDefaults(suiteName: TunnelManager.appGroupId))
+    private var dnsProvider = "1.1.1.1"
+
+    @AppStorage("netfreedom_mtu", store: UserDefaults(suiteName: TunnelManager.appGroupId))
+    private var mtu = 1420
+
+    @AppStorage("netfreedom_worker_url", store: UserDefaults(suiteName: TunnelManager.appGroupId))
+    private var workerUrl = ""
+
+    @AppStorage("netfreedom_worker_uuid", store: UserDefaults(suiteName: TunnelManager.appGroupId))
+    private var workerUuid = ""
 
     var body: some View {
         ScrollView {
@@ -17,14 +29,27 @@ struct SettingsView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal)
 
-                // Kill Switch Section
-                VStack(alignment: .leading, spacing: 12) {
+                VStack(alignment: .leading, spacing: 14) {
                     Toggle(isOn: $killSwitch) {
                         VStack(alignment: .leading, spacing: 4) {
-                            Text("Strict Kill Switch")
+                            Text("Strict Kill Switch (On-Demand)")
                                 .font(.headline)
                                 .foregroundColor(.white)
-                            Text("Block all internet traffic if tunnel unexpectedly disconnects")
+                            Text("Automatically enforce VPN On-Demand if tunnel drops")
+                                .font(.caption)
+                                .foregroundColor(.gray)
+                        }
+                    }
+                    .toggleStyle(SwitchToggleStyle(tint: .cyan))
+
+                    Divider().background(Color.gray.opacity(0.3))
+
+                    Toggle(isOn: $allowLan) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("Allow LAN & AirDrop Traffic")
+                                .font(.headline)
+                                .foregroundColor(.white)
+                            Text("Exclude RFC1918 local subnets from tunnel routing")
                                 .font(.caption)
                                 .foregroundColor(.gray)
                         }
@@ -36,7 +61,6 @@ struct SettingsView: View {
                 .cornerRadius(12)
                 .padding(.horizontal)
 
-                // Stealth Worker Node Section
                 VStack(alignment: .leading, spacing: 12) {
                     Text("Custom Stealth Node (Cloudflare Worker)")
                         .font(.headline)
@@ -47,17 +71,33 @@ struct SettingsView: View {
 
                     TextField("my-tunnel.workers.dev", text: $workerUrl)
                         .textFieldStyle(.roundedBorder)
+                        .autocapitalization(.none)
+                        .disableAutocorrection(true)
 
                     TextField("VLESS UUID (e.g. d342d110-...)", text: $workerUuid)
                         .textFieldStyle(.roundedBorder)
+                        .autocapitalization(.none)
+                        .disableAutocorrection(true)
                 }
                 .padding()
                 .background(Color(red: 0.11, green: 0.16, blue: 0.23))
                 .cornerRadius(12)
                 .padding(.horizontal)
 
-                // MTU and DNS
-                VStack(alignment: .leading, spacing: 12) {
+                VStack(alignment: .leading, spacing: 14) {
+                    Text("Encrypted DNS Resolver")
+                        .font(.headline)
+                        .foregroundColor(.white)
+
+                    Picker("DNS Provider", selection: $dnsProvider) {
+                        Text("Cloudflare (1.1.1.1)").tag("1.1.1.1")
+                        Text("Quad9 Security (9.9.9.9)").tag("9.9.9.9")
+                        Text("Google DNS (8.8.8.8)").tag("8.8.8.8")
+                    }
+                    .pickerStyle(.segmented)
+
+                    Divider().background(Color.gray.opacity(0.3))
+
                     Text("Tunnel MTU: \(mtu)")
                         .font(.headline)
                         .foregroundColor(.white)
