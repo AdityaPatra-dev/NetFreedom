@@ -1,0 +1,65 @@
+name: NetFreedom
+options:
+  bundleIdPrefix: org.netfreedom
+  deploymentTarget:
+    iOS: "15.0"
+  xcodeVersion: "15.0"
+  createIntermediateGroups: true
+
+settings:
+  base:
+    SWIFT_VERSION: "5.9"
+    MARKETING_VERSION: "1.0.19"
+    CURRENT_PROJECT_VERSION: "19"
+    ENABLE_BITCODE: NO
+
+targets:
+  NetFreedom:
+    type: application
+    platform: iOS
+    deploymentTarget: "15.0"
+    sources:
+      - path: NetFreedom
+        excludes:
+          - "**/*.entitlements"
+          - "**/Info.plist"
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: org.netfreedom.app
+        INFOPLIST_FILE: NetFreedom/Info.plist
+        CODE_SIGN_ENTITLEMENTS: NetFreedom/NetFreedom.entitlements
+        TARGETED_DEVICE_FAMILY: "1,2"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+    dependencies:
+      - target: PacketTunnel
+        embed: true
+      - sdk: NetworkExtension.framework
+
+  PacketTunnel:
+    type: app-extension
+    platform: iOS
+    deploymentTarget: "15.0"
+    sources:
+      - path: PacketTunnel
+        excludes:
+          - "**/*.entitlements"
+          - "**/Info.plist"
+          - "ios_bridge.c"
+          - "ios_bridge.h"
+          - "HevTunnelBridge.h"
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: org.netfreedom.app.PacketTunnel
+        INFOPLIST_FILE: PacketTunnel/Info.plist
+        CODE_SIGN_ENTITLEMENTS: PacketTunnel/PacketTunnel.entitlements
+        SWIFT_OBJC_BRIDGING_HEADER: PacketTunnel/HevTunnelBridge.h
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SKIP_INSTALL: YES
+        OTHER_LDFLAGS: "$(inherited) -lc++"
+    dependencies:
+      - framework: Frameworks/HevSocks5Tunnel.xcframework
+        embed: false
+      - framework: Frameworks/ByeDPI.xcframework
+        embed: false
+      - sdk: NetworkExtension.framework
+      - sdk: libresolv.tbd
