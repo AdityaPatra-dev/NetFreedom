@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import asyncio
 import base64
 import http.server
 import json
@@ -172,52 +173,39 @@ def set_keepalive(sock: socket.socket):
 
 
 def run_http_to_socks_bridge():
-    global _bridge_running, _bridge_server
-    try:
-        _bridge_server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        _bridge_server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        _bridge_server.bind(("127.0.0.1", HTTP_PROXY_PORT))
-        _bridge_server.listen(256)
-        _bridge_running = True
-    except Exception as e:
-        print(f"[-] Bridge bind error on {HTTP_PROXY_PORT}: {e}")
-        return
+    """High-efficiency asyncio HTTP/HTTPS-to-SOCKS5 bridge (zero thread-per-connection overhead)."""
+    global _bridge_running
 
-    def socks5_connect(host: str, port: int) -> socket.socket:
-        s5 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        s5.settimeout(10)
-        s5.connect(("127.0.0.1", SOCKS_PORT))
-        s5.sendall(b"\x05\x01\x00")
-        resp = s5.recv(2)
-        if resp != b"\x05\x00":
-            s5.close()
-            raise RuntimeError("SOCKS5 greeting failed")
-
-        host_bytes = host.encode("utf-8")
-        req_pkt = (
-            b"\x05\x01\x00\x03"
-            + bytes([len(host_bytes)])
-            + host_bytes
-            + port.to_bytes(2, "big")
-        )
-        s5.sendall(req_pkt)
-        resp = s5.recv(10)
-        if len(resp) < 2 or resp[1] != 0x00:
-            s5.close()
-            raise RuntimeError("SOCKS5 connect failed")
-        s5.settimeout(None)
-        set_keepalive(s5)
-        return s5
-
-    def client_worker(client_sock: socket.socket):
-        s5 = None
+    async def pipe(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
         try:
-            set_keepalive(client_sock)
-            client_sock.settimeout(15)
-            req = client_sock.recv(8192)
+            while True:
+                data = await asyncio.wait_for(reader.read(65536), timeout=180.0)
+                if not data:
+                    break
+                writer.write(data)
+                await asyncio.wait_for(writer.drain(), timeout=30.0)
+        except Exception:
+            pass
+        finally:
+            try:
+                writer.close()
+            except Exception:
+                pass
+
+    async def handle_client(c_reader: asyncio.StreamReader, c_writer: asyncio.StreamWriter):
+        s_writer = None
+        try:
+            sock = c_writer.get_extra_info("socket")
+            if sock:
+                set_keepalive(sock)
+                try:
+                    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                except Exception:
+                    pass
+
+            req = await asyncio.wait_for(c_reader.read(8192), timeout=15.0)
             if not req:
                 return
-            client_sock.settimeout(None)
 
             first_line = req.split(b"\r\n", 1)[0].decode("utf-8", errors="replace")
             parts = first_line.split()
@@ -231,54 +219,98 @@ def run_http_to_socks_bridge():
                     port = int(port_s)
                 else:
                     host, port = target, 443
-                s5 = socks5_connect(host, port)
-                client_sock.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                initial_payload = None
             else:
-                # Plain HTTP proxy request (e.g. GET http://example.com/path HTTP/1.1)
                 parsed = urllib.parse.urlsplit(target)
                 host = parsed.hostname
                 port = parsed.port or 80
                 if not host:
                     return
-                s5 = socks5_connect(host, port)
                 rel_path = parsed.path or "/"
                 if parsed.query:
                     rel_path += "?" + parsed.query
                 rest = req.split(b"\r\n", 1)[1] if b"\r\n" in req else b""
-                rebuilt = f"{method} {rel_path} {parts[2] if len(parts) > 2 else 'HTTP/1.1'}\r\n".encode("utf-8") + rest
-                s5.sendall(rebuilt)
+                initial_payload = f"{method} {rel_path} {parts[2] if len(parts) > 2 else 'HTTP/1.1'}\r\n".encode("utf-8") + rest
 
-            # Bidirectional streaming with 300s idle timeout (prevents premature drops)
-            sockets = [client_sock, s5]
-            while True:
-                r, _, _ = select.select(sockets, [], [], 300)
-                if not r:
-                    break
-                for s in r:
-                    other = s5 if s is client_sock else client_sock
-                    data = s.recv(65536)
-                    if not data:
-                        return
-                    other.sendall(data)
+            s_reader, s_writer = await asyncio.wait_for(
+                asyncio.open_connection("127.0.0.1", SOCKS_PORT), timeout=8.0
+            )
+            s_sock = s_writer.get_extra_info("socket")
+            if s_sock:
+                set_keepalive(s_sock)
+                try:
+                    s_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                except Exception:
+                    pass
+
+            # SOCKS5 handshake
+            s_writer.write(b"\x05\x01\x00")
+            await s_writer.drain()
+            resp = await asyncio.wait_for(s_reader.readexactly(2), timeout=8.0)
+            if resp != b"\x05\x00":
+                return
+
+            host_bytes = host.encode("utf-8")
+            s_writer.write(
+                b"\x05\x01\x00\x03"
+                + bytes([len(host_bytes)])
+                + host_bytes
+                + port.to_bytes(2, "big")
+            )
+            await s_writer.drain()
+            resp = await asyncio.wait_for(s_reader.readexactly(4), timeout=8.0)
+            if resp[1] != 0x00:
+                return
+            atyp = resp[3]
+            if atyp == 1:
+                await s_reader.readexactly(6)
+            elif atyp == 3:
+                ln = (await s_reader.readexactly(1))[0]
+                await s_reader.readexactly(ln + 2)
+            elif atyp == 4:
+                await s_reader.readexactly(18)
+
+            if initial_payload is None:
+                c_writer.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                await c_writer.drain()
+            else:
+                s_writer.write(initial_payload)
+                await s_writer.drain()
+
+            await asyncio.gather(
+                pipe(c_reader, s_writer),
+                pipe(s_reader, c_writer),
+                return_exceptions=True,
+            )
         except Exception:
             pass
         finally:
-            if s5 is not None:
+            if s_writer is not None:
                 try:
-                    s5.close()
+                    s_writer.close()
                 except Exception:
                     pass
             try:
-                client_sock.close()
+                c_writer.close()
             except Exception:
                 pass
 
-    while _bridge_running:
+    async def main_loop():
+        global _bridge_running
         try:
-            c, _ = _bridge_server.accept()
-            threading.Thread(target=client_worker, args=(c,), daemon=True).start()
-        except Exception:
-            break
+            srv = await asyncio.start_server(
+                handle_client, "127.0.0.1", HTTP_PROXY_PORT, reuse_address=True, backlog=512
+            )
+            _bridge_running = True
+            async with srv:
+                await srv.serve_forever()
+        except Exception as e:
+            print(f"[-] Asyncio bridge error on {HTTP_PROXY_PORT}: {e}")
+            _bridge_running = False
+
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+    loop.run_until_complete(main_loop())
 
 
 def is_ciadpi_running() -> bool:
@@ -527,6 +559,7 @@ def _launch_engine(effective_mode: str, dpi_settings=None, stealth_node=None):
             "-I", "0.0.0.0",
             "-c", "4096",
             "-K", "tls,http",
+            "-T", "15",
             "-s", split_pos,
             "-f", "-1",
             "-t", fake_ttl,
@@ -650,16 +683,36 @@ def stop_bypass():
 
 
 def watchdog_loop():
-    """Monitors the active engine in the background and recovers automatically after sleep/wake or crashes."""
+    """Monitors the active engine and detects laptop sleep/wake or dead sockets, auto-restarting cleanly."""
+    last_wall = time.time()
+    last_mono = time.monotonic()
     while True:
-        time.sleep(5)
+        time.sleep(8)
+        now_wall = time.time()
+        now_mono = time.monotonic()
+        # Detect system suspend/resume (wall clock jumped significantly ahead of monotonic or vice versa)
+        woke_from_sleep = abs((now_wall - last_wall) - (now_mono - last_mono)) > 10.0
+        last_wall = now_wall
+        last_mono = now_mono
+
         with _state_lock:
             if not _desired_connected or not _active_mode:
                 continue
             needs_singbox = _active_mode in ("stealth_tunnel", "warp_shield")
             alive = is_singbox_running() if needs_singbox else is_ciadpi_running()
-            if not alive:
-                print(f"[!] Watchdog detected dead engine for {_active_mode}, restarting...")
+
+            port_ok = False
+            if alive:
+                try:
+                    s = socket.create_connection(("127.0.0.1", SOCKS_PORT), timeout=1.5)
+                    s.close()
+                    port_ok = True
+                except Exception:
+                    port_ok = False
+
+            if not alive or not port_ok or woke_from_sleep:
+                reason = "sleep/wake" if woke_from_sleep else ("unresponsive port" if alive else "dead process")
+                print(f"[!] Watchdog recovering {_active_mode} ({reason})...")
                 try:
                     _launch_engine(_active_mode, _active_dpi_settings, _active_stealth_node)
                 except Exception as e:
