@@ -41,6 +41,46 @@ _cached_latency_ms = 38.5
 _cached_jitter_ms = 0.0
 _cached_captive = False
 _cached_ipv6 = False
+_net_stats = {"rx": 0, "tx": 0, "ts": 0.0, "dl_bps": 0, "ul_bps": 0}
+
+
+def measure_net_throughput():
+    """Reads /proc/net/dev across physical/VPN interfaces and returns (dl_bps, ul_bps, total_rx, total_tx)."""
+    rx_total = 0
+    tx_total = 0
+    try:
+        with open("/proc/net/dev", "r", encoding="utf-8") as f:
+            for line in f.readlines()[2:]:
+                if ":" not in line:
+                    continue
+                iface, rest = line.split(":", 1)
+                iface = iface.strip()
+                if iface.startswith(("lo", "docker", "br-", "veth")):
+                    continue
+                cols = rest.split()
+                if len(cols) >= 9:
+                    rx_total += int(cols[0])
+                    tx_total += int(cols[8])
+    except Exception:
+        return 0, 0, 0, 0
+
+    now = time.monotonic()
+    prev_ts = _net_stats["ts"]
+    if prev_ts > 0 and (now - prev_ts) >= 0.25:
+        dt = now - prev_ts
+        dl = max(0, int((rx_total - _net_stats["rx"]) / dt))
+        ul = max(0, int((tx_total - _net_stats["tx"]) / dt))
+        _net_stats["dl_bps"] = dl
+        _net_stats["ul_bps"] = ul
+        _net_stats["rx"] = rx_total
+        _net_stats["tx"] = tx_total
+        _net_stats["ts"] = now
+    elif prev_ts == 0:
+        _net_stats["rx"] = rx_total
+        _net_stats["tx"] = tx_total
+        _net_stats["ts"] = now
+
+    return _net_stats["dl_bps"], _net_stats["ul_bps"], rx_total, tx_total
 
 
 def load_settings() -> dict:
@@ -759,12 +799,14 @@ class NetFreedomHandler(http.server.SimpleHTTPRequestHandler):
 
         elif self.path == "/api/metrics":
             info = fetch_egress_info()
-            active = is_ciadpi_running() or is_singbox_running()
+            dl_bps, ul_bps, total_rx, total_tx = measure_net_throughput()
             self._send_json(200, {
                 "tcp_latency_ms": _cached_latency_ms,
                 "jitter_ms": _cached_jitter_ms,
-                "download_bytes_sec": 1024 * 128 if active else 0,
-                "upload_bytes_sec": 1024 * 32 if active else 0,
+                "download_bytes_sec": dl_bps,
+                "upload_bytes_sec": ul_bps,
+                "total_rx_bytes": total_rx,
+                "total_tx_bytes": total_tx,
                 "public_ip": info.get("ip"),
                 "country": info.get("country"),
                 "colo": info.get("colo"),
