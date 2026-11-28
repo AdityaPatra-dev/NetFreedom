@@ -43,10 +43,14 @@ Unified, native Swift & SwiftUI application for Apple platforms with system-leve
    ```bash
    ./scripts/build-apple-frameworks.sh
    ```
-2. **Open in Xcode:**
-   Open `apps/apple/` in Xcode, or link `PacketTunnel` target with the `NetworkExtension` framework and embed `HevSocks5Tunnel.xcframework`.
-3. **Capabilities & Entitlements:**
-   - App: Enable **App Sandbox**, **Network Extensions** (`Packet Tunnel`).
-   - PacketTunnel: Enable **Network Extensions** (`Packet Tunnel Provider`).
+2. **Generate Xcode Project (`xcodegen`):**
+   ```bash
+   cd apps/apple
+   brew install xcodegen
+   xcodegen generate
+   open NetFreedom.xcodeproj
+   ```
+3. **Capabilities & Signing:**
+   - Select your Apple Developer Team in Xcode for both `NetFreedom` and `PacketTunnel` targets (`group.org.netfreedom.app` App Group and `packet-tunnel-provider` NetworkExtension entitlements are pre-configured).
 4. **Build & Run:**
-   Target physical iPhone, iPad, or Mac.
+   Target physical iPhone or iPad (iOS 15.0+).

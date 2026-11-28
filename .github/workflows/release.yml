@@ -188,18 +188,53 @@ jobs:
           path: dist/*
 
   # --------------------------------------------------------------------------
-  # 3. Apple (iOS & macOS) Frameworks Release
+  # 3. Apple (iOS & macOS) Frameworks & iOS App Release
   # --------------------------------------------------------------------------
   build-release-apple:
-    name: Build Apple iOS Framework & macOS Universal
+    name: Build Apple iOS IPA, XCFrameworks & macOS Universal
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
 
-      - name: Compile Apple XCFramework and Universal ByeDPI
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Compile Apple XCFrameworks and Universal ByeDPI
         run: ./scripts/build-apple-frameworks.sh
+
+      - name: Generate Xcode Project & Build iOS Simulator Verification
+        working-directory: apps/apple
+        run: |
+          xcodegen generate
+          xcodebuild build \
+            -project NetFreedom.xcodeproj \
+            -scheme NetFreedom \
+            -configuration Release \
+            -destination 'generic/platform=iOS Simulator' \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO
+
+      - name: Archive & Package Unsigned iOS IPA
+        working-directory: apps/apple
+        run: |
+          TAG="${{ github.ref_name || inputs.version_tag }}"
+          xcodebuild archive \
+            -project NetFreedom.xcodeproj \
+            -scheme NetFreedom \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -archivePath /tmp/NetFreedom.xcarchive \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO
+
+          mkdir -p /tmp/ipa/Payload
+          cp -R /tmp/NetFreedom.xcarchive/Products/Applications/NetFreedom.app /tmp/ipa/Payload/
+          cd /tmp/ipa
+          zip -r "${GITHUB_WORKSPACE}/dist/apple/NetFreedom-${TAG}-ios-unsigned.ipa" Payload
+          cd "${GITHUB_WORKSPACE}/dist/apple"
+          shasum -a 256 "NetFreedom-${TAG}-ios-unsigned.ipa" > "NetFreedom-${TAG}-ios-unsigned.ipa.sha256"
 
       - name: Upload Apple Artifacts
         uses: actions/upload-artifact@v4
@@ -347,6 +382,8 @@ jobs:
             
             ### 🍏 Apple (iOS & macOS)
             
+            - **`NetFreedom-*-ios-unsigned.ipa`**: Native SwiftUI iOS app + `PacketTunnel` NetworkExtension (sideload/sign with Xcode, AltStore/SideStore paid cert, or TrollStore).
+            - **`NetFreedom-Apple-ByeDPI.xcframework.zip`**: Multi-arch static `ByeDPI.xcframework` (`iphoneos`, `iphonesimulator`, `macosx`).
             - **`NetFreedom-Apple-HevSocks5Tunnel.xcframework.zip`**: Universal Apple XCFramework compiled for physical iOS (`iphoneos-arm64`), iOS Simulator (`iphonesimulator`), and macOS.
             - **`ciadpi-macos-universal`**: Standalone universal binary for Apple Silicon & Intel Macs.
             
