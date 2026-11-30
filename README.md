@@ -27,16 +27,43 @@
   <table>
     <tr>
       <td align="center" width="50%">
+        <b>📱 Dashboard (Ready to Connect)</b><br/><br/>
+        <img src="docs/images/dashboard_disconnected.jpg" alt="NetFreedom Dashboard Disconnected" width="260"/>
+      </td>
+      <td align="center" width="50%">
+        <b>🟢 Connected & Bypassing (Live Telemetry)</b><br/><br/>
+        <img src="docs/images/dashboard_connected.jpg" alt="NetFreedom Dashboard Connected" width="260"/>
+      </td>
+    </tr>
+    <tr>
+      <td align="center" width="50%">
+        <b>🧪 DPI Evasion Lab</b><br/><br/>
+        <img src="docs/images/dpi_evasion_lab.jpg" alt="NetFreedom DPI Evasion Lab" width="260"/>
+      </td>
+      <td align="center" width="50%">
+        <b>🩺 Live Network Diagnostics</b><br/><br/>
+        <img src="docs/images/live_diagnostics.jpg" alt="NetFreedom Live Diagnostics" width="260"/>
+      </td>
+    </tr>
+    <tr>
+      <td align="center" width="50%">
         <b>📱 NetFreedom Android App (Active VPN)</b><br/><br/>
-        <img src="docs/images/android_app.png" alt="NetFreedom Android App" width="320"/>
+        <img src="docs/images/android_app.png" alt="NetFreedom Android App" width="260"/>
       </td>
       <td align="center" width="50%">
         <b>⚡ Verified Unblocking (`en-thunderscans.com`)</b><br/><br/>
-        <img src="docs/images/thunderscans_verified.png" alt="Thunderscans Unblocked in Chrome" width="320"/>
+        <img src="docs/images/thunderscans_verified.png" alt="Thunderscans Unblocked in Chrome" width="260"/>
       </td>
     </tr>
   </table>
 </div>
+
+### 🎬 Demo & Installation Videos
+
+| Video | Description | Link |
+| :--- | :--- | :---: |
+| **📱 App Demo Walkthrough** | Live Android walkthrough: Smart Auto-Pilot, DPI Evasion Lab, Diagnostics & active bypass telemetry. | [**▶️ Watch Demo Video**](docs/videos/netfreedom_demo.mp4) |
+| **🛠️ Installation Video Guide** | Step-by-step setup and installation walkthrough for NetFreedom. | [**▶️ Watch Installation Video**](docs/videos/NetFreedom_Installation_Video_Latest.mp4) |
 
 ---
 
