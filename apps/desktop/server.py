@@ -612,6 +612,7 @@ def _launch_engine(effective_mode: str, dpi_settings=None, stealth_node=None):
 def set_system_proxy():
     # 1. GNOME
     try:
+        subprocess.run(["gsettings", "set", "org.gnome.system.proxy", "use-same-proxy", "false"], check=True)
         subprocess.run(["gsettings", "set", "org.gnome.system.proxy.http", "host", "127.0.0.1"], check=True)
         subprocess.run(["gsettings", "set", "org.gnome.system.proxy.http", "port", str(HTTP_PROXY_PORT)], check=True)
         subprocess.run(["gsettings", "set", "org.gnome.system.proxy.http", "enabled", "true"], check=True)
@@ -895,8 +896,12 @@ class NetFreedomHandler(http.server.SimpleHTTPRequestHandler):
 
 if __name__ == "__main__":
     os.chdir(str(DIST_DIR))
-    if (is_ciadpi_running() or is_singbox_running()) and not _bridge_running:
-        threading.Thread(target=run_http_to_socks_bridge, daemon=True).start()
+    if is_ciadpi_running() or is_singbox_running():
+        if not _bridge_running:
+            threading.Thread(target=run_http_to_socks_bridge, daemon=True).start()
+    else:
+        # Clean up stale proxy left behind from an unexpected shutdown or reboot
+        clear_system_proxy()
 
     threading.Thread(target=watchdog_loop, daemon=True).start()
 
