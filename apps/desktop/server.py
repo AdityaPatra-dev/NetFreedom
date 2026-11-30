@@ -600,6 +600,8 @@ def _launch_engine(effective_mode: str, dpi_settings=None, stealth_node=None):
             "-c", "4096",
             "-K", "tls,http",
             "-T", "15",
+            "-A", "torst,redirect,ssl_err",
+            "-u", "300",
             "-s", split_pos,
             "-f", "-1",
             "-t", fake_ttl,
