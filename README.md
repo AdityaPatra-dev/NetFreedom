@@ -62,7 +62,7 @@
 
 | Video | Description | Link |
 | :--- | :--- | :---: |
-| **📱 App Demo Walkthrough** | Live Android walkthrough: Smart Auto-Pilot, DPI Evasion Lab, Diagnostics & active bypass telemetry. | [**▶️ Watch Demo Video**](docs/videos/netfreedom_demo.mp4) |
+| **📱 App Demo Walkthrough** | Live Android walkthrough: Smart Auto-Pilot, DPI Evasion Lab, Diagnostics & active bypass telemetry. | [**▶️ Watch Demo Video**](https://adityapatradev.web.app/projects/netfreedom/demo.mp4) |
 | **🛠️ Installation Video Guide** | Step-by-step setup and installation walkthrough for NetFreedom. | [**▶️ Watch Installation Video**](docs/videos/NetFreedom_Installation_Video_Latest.mp4) |
 
 ---
