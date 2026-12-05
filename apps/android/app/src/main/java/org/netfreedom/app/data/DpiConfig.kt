@@ -1,7 +1,7 @@
 package org.netfreedom.app.data
 
 data class DpiConfig(
-    val splitPos: String = "2+s",
+    val splitPos: String = "1",
     val fakeTtl: Int = 3,
     val fakeSni: String = "cloudflare.com",
     val splitHttpReq: Boolean = true,
@@ -30,7 +30,7 @@ data class DpiConfig(
             args.add("-t")
             args.add(fakeTtl.toString())
         }
-        if (fakeSni.isNotEmpty()) {
+        if (fakeSni.isNotEmpty() && ttlModifier == 0) {
             args.add("-d")
             args.add("1+s")
         }

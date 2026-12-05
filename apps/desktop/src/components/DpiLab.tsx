@@ -16,9 +16,9 @@ export const DpiLab: React.FC<DpiLabProps> = ({ dpiSettings, setDpiSettings }) =
 
   const resetToCampusPreset = () => {
     setDpiSettings({
-      split_pos: '2+s',
+      split_pos: '1',
       fake_ttl: 3,
-      disorder: true,
+      disorder: false,
       fake_rst: false,
       local_port: 1080,
     });
@@ -58,7 +58,7 @@ export const DpiLab: React.FC<DpiLabProps> = ({ dpiSettings, setDpiSettings }) =
               <span className="text-xs font-mono text-emerald-400">{dpiSettings.split_pos}</span>
             </div>
             <div className="grid grid-cols-4 gap-2">
-              {['1+s', '2+s', '3+s', '1+h'].map((pos) => (
+              {['1', '1+s', '2+s', '1+h'].map((pos) => (
                 <button
                   key={pos}
                   onClick={() => setDpiSettings((prev) => ({ ...prev, split_pos: pos }))}
@@ -73,7 +73,7 @@ export const DpiLab: React.FC<DpiLabProps> = ({ dpiSettings, setDpiSettings }) =
               ))}
             </div>
             <p className="text-[11px] text-gray-500 mt-1">
-              `2+s` slices the TLS ClientHello at byte 2 of the SNI domain name, confusing DPI state parsers.
+              `1` splits at byte 1 of the TLS record, defeating strict DPI appliances; `2+s` slices at byte 2 of the SNI.
             </p>
           </div>
 

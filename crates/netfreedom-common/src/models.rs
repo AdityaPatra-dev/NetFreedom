@@ -52,9 +52,9 @@ pub struct DpiConfig {
 impl Default for DpiConfig {
     fn default() -> Self {
         Self {
-            split_pos: "1+s".to_string(),
+            split_pos: "1".to_string(),
             fake_ttl: 3,
-            disorder: true,
+            disorder: false,
             fake_rst: false,
             local_port: 1080,
         }

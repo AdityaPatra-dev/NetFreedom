@@ -115,7 +115,7 @@ async fn main() -> anyhow::Result<()> {
                         "-i", "127.0.0.1",
                         "-p", "1080",
                         "-I", "0.0.0.0",
-                        "-s", "2+s",
+                        "-s", "1",
                         "-f", "-1",
                         "-t", "3",
                         "-D"
@@ -123,7 +123,7 @@ async fn main() -> anyhow::Result<()> {
                     .status();
                 if status.is_err() || !status.unwrap().success() {
                     let _ = std::process::Command::new("ciadpi")
-                        .args(&["-i", "127.0.0.1", "-p", "1080", "-I", "0.0.0.0", "-s", "2+s", "-f", "-1", "-t", "3", "-D"])
+                        .args(&["-i", "127.0.0.1", "-p", "1080", "-I", "0.0.0.0", "-s", "1", "-f", "-1", "-t", "3", "-D"])
                         .status();
                 }
 
@@ -173,7 +173,7 @@ async fn main() -> anyhow::Result<()> {
                         "-i", "127.0.0.1",
                         "-p", "1080",
                         "-I", "0.0.0.0",
-                        "-s", "2+s",
+                        "-s", "1",
                         "-f", "-1",
                         "-n", "www.google.com",
                     ])
@@ -237,7 +237,7 @@ async fn main() -> anyhow::Result<()> {
 
             println!("[+] NetFreedom Stealth Bypass is now ACTIVE system-wide!");
             println!("  * Proxy: SOCKS5 127.0.0.1:1080");
-            println!("  * Mode: SNI Cleave (2+s) + Fake TTL (3) + TCP Disordering");
+            println!("  * Mode: TLS Record Split (1) + Fake TTL (3)");
             println!("  * Windows System Proxy: ACTIVE (All browsers routed automatically)");
             println!("\n[>] Verifying access to https://en-thunderscans.com...");
             let proxy_url = if cfg!(target_os = "windows") {

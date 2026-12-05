@@ -20,7 +20,7 @@ export function App() {
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   const [dpiSettings, setDpiSettings] = useState<DpiSettings>({
-    split_pos: '2+s',
+    split_pos: '1',
     fake_ttl: 3,
     disorder: false,
     fake_rst: false,

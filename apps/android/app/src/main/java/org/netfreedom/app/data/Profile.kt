@@ -27,7 +27,7 @@ data class NetworkProfile(
             serverPort = 443,
             dnsServer = "1.1.1.1",
             ipv6Block = true,
-            dpiConfig = DpiConfig(splitPos = "2+s", fakeTtl = 3, ttlModifier = -1)
+            dpiConfig = DpiConfig(splitPos = "1", fakeTtl = 3, ttlModifier = -1)
         )
         val DEFAULT_WARP = NetworkProfile(
             id = "warp-shield",
@@ -44,7 +44,7 @@ data class NetworkProfile(
             mode = ConnectivityMode.BYEDPI,
             dnsServer = "1.1.1.1",
             ipv6Block = true,
-            dpiConfig = DpiConfig(splitPos = "2+s", fakeTtl = 3, ttlModifier = -1)
+            dpiConfig = DpiConfig(splitPos = "1", fakeTtl = 3, ttlModifier = -1)
         )
         val DEFAULT_HYBRID = NetworkProfile(
             id = "hybrid-stealth",
@@ -54,7 +54,7 @@ data class NetworkProfile(
             serverPort = 2408,
             dnsServer = "1.1.1.1",
             ipv6Block = true,
-            dpiConfig = DpiConfig(splitPos = "2+s", fakeTtl = 3, ttlModifier = -1)
+            dpiConfig = DpiConfig(splitPos = "1", fakeTtl = 3, ttlModifier = -1)
         )
     }
 }

@@ -143,7 +143,7 @@ pub async fn register_warp_account(client: &reqwest::Client) -> anyhow::Result<W
         }
         _ => {
             warn!("Direct WARP registration failed or timed out (SNI blocked). Attempting ephemeral desync bypass...");
-            // 2. Second attempt: Ephemeral ciadpi proxy on port 19088 with packet desynchronization (-s 2+s -f -1 -t 3 -d 1+s)
+            // 2. Second attempt: Ephemeral ciadpi proxy on port 19088 with packet desynchronization (-s 1 -f -1 -t 3)
             let mut registered_val = None;
 
             if let Some(ciadpi_bin) = find_ciadpi_binary() {
@@ -158,10 +158,9 @@ pub async fn register_warp_account(client: &reqwest::Client) -> anyhow::Result<W
                     "-i", "127.0.0.1",
                     "-p", &ephemeral_port.to_string(),
                     "-I", "0.0.0.0",
-                    "-s", "2+s",
+                    "-s", "1",
                     "-f", "-1",
                     "-t", "3",
-                    "-d", "1+s",
                 ])
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())

@@ -150,7 +150,7 @@ def get_or_register_warp_account() -> dict:
                 except Exception:
                     # Direct TLS to api.cloudflareclient.com is blocked by DPI: spawn ephemeral ciadpi on 19088
                     ephemeral = subprocess.Popen(
-                        [str(CIADPI_BIN), "-i", "127.0.0.1", "-p", "19088", "-I", "0.0.0.0", "-s", "2+s", "-f", "-1", "-t", "3", "-d", "1+s"],
+                        [str(CIADPI_BIN), "-i", "127.0.0.1", "-p", "19088", "-I", "0.0.0.0", "-s", "1", "-f", "-1", "-t", "3"],
                         stdout=subprocess.DEVNULL,
                         stderr=subprocess.DEVNULL,
                     )
@@ -586,10 +586,10 @@ def _launch_engine(effective_mode: str, dpi_settings=None, stealth_node=None):
     else:
         # DPI Desync (ByeDPI): tuned with high max-conn (-c 4096) and TLS/HTTP protocol filter (-K tls,http)
         # so P2P/torrent handshakes and high-concurrency downloads are not corrupted or exhausted.
-        split_pos = "2+s"
+        split_pos = "1"
         fake_ttl = "3"
         if dpi_settings:
-            split_pos = dpi_settings.get("split_pos", "2+s")
+            split_pos = dpi_settings.get("split_pos", "1")
             fake_ttl = str(dpi_settings.get("fake_ttl", 3))
 
         cmd = [
@@ -605,7 +605,6 @@ def _launch_engine(effective_mode: str, dpi_settings=None, stealth_node=None):
             "-s", split_pos,
             "-f", "-1",
             "-t", fake_ttl,
-            "-d", "1+s",
             "-D",
         ]
         subprocess.run(cmd, check=True)
@@ -637,21 +636,10 @@ def set_system_proxy():
         except Exception:
             pass
 
-    # 3. Universal systemd / XDG environment.d
-    try:
-        env_dir = Path(os.environ.get("HOME", "")) / ".config" / "environment.d"
-        env_dir.mkdir(parents=True, exist_ok=True)
-        (env_dir / "99-netfreedom.conf").write_text(
-            f"http_proxy=http://127.0.0.1:{HTTP_PROXY_PORT}\n"
-            f"https_proxy=http://127.0.0.1:{HTTP_PROXY_PORT}\n"
-            f"all_proxy=socks5h://127.0.0.1:{SOCKS_PORT}\n"
-            f"HTTP_PROXY=http://127.0.0.1:{HTTP_PROXY_PORT}\n"
-            f"HTTPS_PROXY=http://127.0.0.1:{HTTP_PROXY_PORT}\n"
-            f"ALL_PROXY=socks5h://127.0.0.1:{SOCKS_PORT}\n",
-            encoding="utf-8",
-        )
-    except Exception:
-        pass
+    # Note: Do NOT write ~/.config/environment.d/99-netfreedom.conf because systemd --user
+    # persists those env vars (including socks5h:// which breaks Chromium/Edge) across the entire
+    # desktop session even after NetFreedom disconnects. GNOME gsettings & KDE kioslaverc
+    # update dynamically in real time without poisoning child process environments.
 
 
 def clear_system_proxy():
@@ -669,6 +657,10 @@ def clear_system_proxy():
         env_file = Path(os.environ.get("HOME", "")) / ".config" / "environment.d" / "99-netfreedom.conf"
         if env_file.exists():
             env_file.unlink()
+        subprocess.run(
+            ["systemctl", "--user", "unset-environment", "http_proxy", "https_proxy", "all_proxy", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"],
+            capture_output=True,
+        )
     except Exception:
         pass
 

@@ -535,7 +535,7 @@ async fn connect_profile(
     let split_pos = dpi_settings
         .as_ref()
         .and_then(|s| s.split_pos.clone())
-        .unwrap_or_else(|| "2+s".to_string());
+        .unwrap_or_else(|| "1".to_string());
     let fake_ttl = dpi_settings.as_ref().and_then(|s| s.fake_ttl).unwrap_or(3);
     let disorder = dpi_settings.as_ref().and_then(|s| s.disorder).unwrap_or(false);
     let fake_rst = dpi_settings.as_ref().and_then(|s| s.fake_rst).unwrap_or(false);

@@ -30,7 +30,7 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
             "-p", String(localPort),
             "-c", "2048",
             "-K", "tls,http",
-            "-s", "2+s",
+            "-s", "1",
             "-d", "1+s",
             "-r", "1+s"
         ]
