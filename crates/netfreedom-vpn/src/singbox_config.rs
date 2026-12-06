@@ -38,11 +38,10 @@ pub fn generate_singbox_warp_config(warp: &WarpConfig, enable_tun: bool, socks_p
             "type": "tun",
             "tag": "tun-in",
             "interface_name": "NetFreedom",
-            "inet4_address": "172.19.0.1/30",
+            "address": ["172.19.0.1/30"],
             "auto_route": true,
             "strict_route": true,
-            "stack": "system",
-            "sniff": true
+            "stack": "system"
         }));
     }
 
@@ -104,6 +103,9 @@ pub fn generate_singbox_warp_config(warp: &WarpConfig, enable_tun: bool, socks_p
             "final": "warp-out",
             "rules": [
                 {
+                    "action": "sniff"
+                },
+                {
                     "protocol": "dns",
                     "action": "hijack-dns"
                 },
@@ -133,11 +135,10 @@ pub fn generate_singbox_stealth_config(
             "type": "tun",
             "tag": "tun-in",
             "interface_name": "NetFreedom",
-            "inet4_address": "172.19.0.1/30",
+            "address": ["172.19.0.1/30"],
             "auto_route": true,
             "strict_route": true,
-            "stack": "system",
-            "sniff": true
+            "stack": "system"
         }));
     }
 
@@ -182,6 +183,9 @@ pub fn generate_singbox_stealth_config(
             "final": "stealth-out",
             "rules": [
                 {
+                    "action": "sniff"
+                },
+                {
                     "protocol": "dns",
                     "action": "hijack-dns"
                 },
@@ -202,11 +206,15 @@ mod tests {
 
     #[test]
     fn test_singbox_stealth_config_1_14_schema() {
-        let json_str = generate_singbox_stealth_config(None, false, 1080);
+        let json_str = generate_singbox_stealth_config(None, true, 1080);
         let parsed: serde_json::Value = serde_json::from_str(&json_str).unwrap();
         assert_eq!(parsed["dns"]["servers"][0]["type"], "tcp");
         assert_eq!(parsed["dns"]["servers"][0]["server"], "1.1.1.1");
-        assert_eq!(parsed["route"]["rules"][0]["action"], "hijack-dns");
+        assert_eq!(parsed["inbounds"][0]["address"][0], "172.19.0.1/30");
+        assert!(parsed["inbounds"][0].get("inet4_address").is_none());
+        assert!(parsed["inbounds"][0].get("sniff").is_none());
+        assert_eq!(parsed["route"]["rules"][0]["action"], "sniff");
+        assert_eq!(parsed["route"]["rules"][1]["action"], "hijack-dns");
     }
 
     #[test]

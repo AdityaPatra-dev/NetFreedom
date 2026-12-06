@@ -21,6 +21,187 @@ struct EgressCache {
 
 static EGRESS_CACHE: Mutex<Option<EgressCache>> = Mutex::new(None);
 static IS_FETCHING_EGRESS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static BRIDGE_LISTENING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static BRIDGE_SOCKS_PORT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(1080);
+
+async fn socks5_connect(socks_port: u16, host: &str, port: u16) -> Result<tokio::net::TcpStream, String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stream = tokio::time::timeout(
+        Duration::from_secs(6),
+        tokio::net::TcpStream::connect(("127.0.0.1", socks_port)),
+    )
+    .await
+    .map_err(|_| "SOCKS5 connect timeout".to_string())?
+    .map_err(|e| format!("SOCKS5 connect failed: {}", e))?;
+
+    let _ = stream.set_nodelay(true);
+    stream.write_all(&[0x05, 0x01, 0x00]).await.map_err(|e| e.to_string())?;
+    let mut greeting = [0u8; 2];
+    stream.read_exact(&mut greeting).await.map_err(|e| e.to_string())?;
+    if greeting != [0x05, 0x00] {
+        return Err("SOCKS5 auth rejected".to_string());
+    }
+
+    let host_bytes = host.as_bytes();
+    if host_bytes.len() > 255 {
+        return Err("Hostname too long".to_string());
+    }
+    let mut req = Vec::with_capacity(7 + host_bytes.len());
+    req.extend_from_slice(&[0x05, 0x01, 0x00, 0x03, host_bytes.len() as u8]);
+    req.extend_from_slice(host_bytes);
+    req.extend_from_slice(&port.to_be_bytes());
+    stream.write_all(&req).await.map_err(|e| e.to_string())?;
+
+    let mut hdr = [0u8; 4];
+    stream.read_exact(&mut hdr).await.map_err(|e| e.to_string())?;
+    if hdr[1] != 0x00 {
+        return Err(format!("SOCKS5 connect error code: {}", hdr[1]));
+    }
+    let tail_len = match hdr[3] {
+        0x01 => 6,
+        0x04 => 18,
+        0x03 => {
+            let mut l = [0u8; 1];
+            stream.read_exact(&mut l).await.map_err(|e| e.to_string())?;
+            l[0] as usize + 2
+        }
+        _ => return Err("Invalid SOCKS5 ATYP".to_string()),
+    };
+    let mut tail = vec![0u8; tail_len];
+    stream.read_exact(&mut tail).await.map_err(|e| e.to_string())?;
+    Ok(stream)
+}
+
+fn split_host_port(authority: &str, default_port: u16) -> Option<(String, u16)> {
+    if let Some(rest) = authority.strip_prefix('[') {
+        if let Some((host, port_part)) = rest.split_once(']') {
+            let port = port_part
+                .strip_prefix(':')
+                .and_then(|p| p.parse::<u16>().ok())
+                .unwrap_or(default_port);
+            return Some((host.to_string(), port));
+        }
+        return None;
+    }
+    if let Some((host, port_str)) = authority.rsplit_once(':') {
+        if let Ok(port) = port_str.parse::<u16>() {
+            return Some((host.to_string(), port));
+        }
+    }
+    Some((authority.to_string(), default_port))
+}
+
+async fn handle_http_proxy_client(mut client: tokio::net::TcpStream) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let _ = client.set_nodelay(true);
+    let mut buf = Vec::with_capacity(4096);
+    let mut tmp = [0u8; 4096];
+    let header_end = loop {
+        match tokio::time::timeout(Duration::from_secs(10), client.read(&mut tmp)).await {
+            Ok(Ok(0)) | Err(_) => return,
+            Ok(Ok(n)) => {
+                buf.extend_from_slice(&tmp[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos;
+                }
+                if buf.len() > 16384 {
+                    return;
+                }
+            }
+            Ok(Err(_)) => return,
+        }
+    };
+
+    let header_str = String::from_utf8_lossy(&buf[..header_end]);
+    let mut lines = header_str.split("\r\n");
+    let first_line = match lines.next() {
+        Some(l) => l,
+        None => return,
+    };
+    let parts: Vec<&str> = first_line.split_whitespace().collect();
+    if parts.len() < 2 {
+        return;
+    }
+    let method = parts[0];
+    let target = parts[1];
+    let version = parts.get(2).copied().unwrap_or("HTTP/1.1");
+    let socks_port = BRIDGE_SOCKS_PORT.load(std::sync::atomic::Ordering::SeqCst);
+
+    if method.eq_ignore_ascii_case("CONNECT") {
+        let Some((host, port)) = split_host_port(target, 443) else {
+            return;
+        };
+        let Ok(mut socks) = socks5_connect(socks_port, &host, port).await else {
+            let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n").await;
+            return;
+        };
+        if client.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").await.is_err() {
+            return;
+        }
+        let extra = &buf[header_end + 4..];
+        if !extra.is_empty() && socks.write_all(extra).await.is_err() {
+            return;
+        }
+        let _ = tokio::io::copy_bidirectional(&mut client, &mut socks).await;
+    } else {
+        let stripped = target
+            .strip_prefix("http://")
+            .or_else(|| target.strip_prefix("https://"))
+            .unwrap_or(target);
+        let (authority, path) = match stripped.find('/') {
+            Some(idx) => (&stripped[..idx], &stripped[idx..]),
+            None => (stripped, "/"),
+        };
+        let Some((host, port)) = split_host_port(authority, 80) else {
+            return;
+        };
+        let Ok(mut socks) = socks5_connect(socks_port, &host, port).await else {
+            let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n").await;
+            return;
+        };
+        let mut rebuilt = format!("{} {} {}\r\n", method, path, version);
+        for hdr in lines {
+            if hdr.to_ascii_lowercase().starts_with("proxy-connection:") {
+                continue;
+            }
+            rebuilt.push_str(hdr);
+            rebuilt.push_str("\r\n");
+        }
+        rebuilt.push_str("\r\n");
+        if socks.write_all(rebuilt.as_bytes()).await.is_err() {
+            return;
+        }
+        let extra = &buf[header_end + 4..];
+        if !extra.is_empty() && socks.write_all(extra).await.is_err() {
+            return;
+        }
+        let _ = tokio::io::copy_bidirectional(&mut client, &mut socks).await;
+    }
+}
+
+async fn ensure_http_to_socks_bridge(http_port: u16, socks_port: u16) -> bool {
+    use std::sync::atomic::Ordering;
+    BRIDGE_SOCKS_PORT.store(socks_port, Ordering::SeqCst);
+    if BRIDGE_LISTENING.load(Ordering::SeqCst) {
+        return true;
+    }
+    let Ok(listener) = tokio::net::TcpListener::bind(("127.0.0.1", http_port)).await else {
+        return false;
+    };
+    BRIDGE_LISTENING.store(true, Ordering::SeqCst);
+    tauri::async_runtime::spawn(async move {
+        loop {
+            match listener.accept().await {
+                Ok((stream, _)) => {
+                    tauri::async_runtime::spawn(handle_http_proxy_client(stream));
+                }
+                Err(_) => break,
+            }
+        }
+        BRIDGE_LISTENING.store(false, Ordering::SeqCst);
+    });
+    true
+}
 
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
@@ -163,6 +344,341 @@ fn find_ciadpi_binary() -> Option<PathBuf> {
     }
 
     candidates.into_iter().find(|p| p.exists())
+}
+
+#[cfg(target_os = "windows")]
+fn spawn_ciadpi_engine(
+    local_port: u16,
+    split_pos: &str,
+    fake_ttl: u32,
+    disorder: bool,
+    fake_rst: bool,
+) -> Result<std::process::Child, String> {
+    let ciadpi_bin = find_ciadpi_binary()
+        .ok_or_else(|| "ciadpi.exe binary not found. Please install or place it in the NetFreedom application folder.".to_string())?;
+
+    let mut args = vec![
+        "-i".to_string(),
+        "127.0.0.1".to_string(),
+        "-p".to_string(),
+        local_port.to_string(),
+        "-I".to_string(),
+        "0.0.0.0".to_string(),
+        "-c".to_string(),
+        "4096".to_string(),
+        "-K".to_string(),
+        "tls,http".to_string(),
+        "-T".to_string(),
+        "15".to_string(),
+        "-A".to_string(),
+        "torst,redirect,ssl_err".to_string(),
+        "-u".to_string(),
+        "300".to_string(),
+        "-s".to_string(),
+        split_pos.to_string(),
+        "-f".to_string(),
+        "-1".to_string(),
+        "-t".to_string(),
+        fake_ttl.to_string(),
+        "-n".to_string(),
+        "www.google.com".to_string(),
+    ];
+
+    if disorder {
+        args.push("-d".to_string());
+        args.push("1+s".to_string());
+    }
+    if fake_rst {
+        args.push("-r".to_string());
+        args.push("1+s".to_string());
+    }
+
+    let mut cmd = win_cmd(&ciadpi_bin);
+    if let Some(parent) = ciadpi_bin.parent() {
+        cmd.current_dir(parent);
+    }
+    cmd.args(&args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| format!("Failed to start ByeDPI engine: {}", e))
+}
+
+#[cfg(target_os = "windows")]
+async fn spawn_best_goodbyedpi(
+    gbdpi_bin: &PathBuf,
+    temp_dir: &PathBuf,
+) -> Option<(std::process::Child, String)> {
+    const FAKE_HEX: &str = "160301FFFF01FFFFFF0303594F5552204144564552544953454D454E542048455245202D202431302F6D6F000000000009000000050003000000";
+    let presets: &[(&str, &[&str])] = &[
+        ("fake-hex-ttl3", &["-5", "-p", "-q", "-e", "1", "-f", "1", "--set-ttl", "3", "--fake-from-hex", FAKE_HEX]),
+        ("fake-hex-ttl2", &["-5", "-p", "-q", "-e", "1", "-f", "1", "--set-ttl", "2", "--fake-from-hex", FAKE_HEX]),
+        ("fake-hex-ttl4", &["-5", "-p", "-q", "-e", "1", "-f", "1", "--set-ttl", "4", "--fake-from-hex", FAKE_HEX]),
+        ("fake-hex-6", &["-6", "-p", "-q", "-e", "1", "-f", "1", "--fake-from-hex", FAKE_HEX]),
+        ("fake-hex-8", &["-8", "-p", "-q", "-e", "1", "-f", "1", "--fake-from-hex", FAKE_HEX]),
+        ("fake-hex-ttl3-gen1", &["-5", "-p", "-q", "-e", "1", "-f", "1", "--set-ttl", "3", "--fake-gen", "1", "--fake-from-hex", FAKE_HEX]),
+        ("fake-hex-5", &["-5", "-p", "-q", "-e", "1", "-f", "1", "--fake-gen", "5", "--fake-from-hex", FAKE_HEX]),
+        ("fortinet-ttl3-sni", &["-5", "-p", "-q", "--frag-by-sni", "--set-ttl", "3", "--fake-with-sni", "www.google.com"]),
+        ("fortinet-wrong-seq-sni", &["-6", "-p", "-q", "-e", "1", "-f", "1", "--frag-by-sni", "--fake-with-sni", "www.google.com"]),
+        ("preset-9-sni", &["-9", "-p", "--frag-by-sni"]),
+        ("preset-9-default", &["-9"]),
+    ];
+
+    let preset_cache = temp_dir.join("gbdpi_preset_v2.txt");
+    let cached_name = std::fs::read_to_string(&preset_cache)
+        .ok()
+        .map(|s| s.trim().to_string());
+
+    let mut ordered: Vec<(&str, &[&str])> = Vec::with_capacity(presets.len());
+    if let Some(ref cname) = cached_name {
+        if let Some(found) = presets.iter().find(|(n, _)| *n == cname.as_str()) {
+            ordered.push(*found);
+        }
+    }
+    for p in presets {
+        if cached_name.as_deref() != Some(p.0) {
+            ordered.push(*p);
+        }
+    }
+
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_millis(2200))
+        .build()
+        .ok()?;
+
+    let mut best_preset: Option<(u8, &str, &[&str], String)> = None;
+
+    for (name, args) in ordered {
+        let _ = win_cmd("taskkill")
+            .args(&["/F", "/IM", "goodbyedpi.exe"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+
+        let mut cmd = win_cmd(gbdpi_bin);
+        if let Some(parent) = gbdpi_bin.parent() {
+            cmd.current_dir(parent);
+        }
+        let Ok(mut child) = cmd
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        else {
+            continue;
+        };
+
+        tokio::time::sleep(tokio::time::Duration::from_millis(250)).await;
+        if !matches!(child.try_wait(), Ok(None)) {
+            continue;
+        }
+
+        let (epic_res, steam_res, thunder_res, google_res) = tokio::join!(
+            client.head("https://account-public-service-prod.ol.epicgames.com/account/api/version").send(),
+            client.head("https://store.steampowered.com").send(),
+            client.head("https://en-thunderscans.com").send(),
+            client.head("https://www.google.com").send(),
+        );
+        let epic_ok = epic_res.is_ok();
+        let steam_ok = steam_res.is_ok();
+        let thunder_ok = thunder_res.is_ok();
+        let google_ok = google_res.is_ok();
+
+        let label = format!(
+            "{} (epic={} steam={} thunder={} google={})",
+            name, epic_ok, steam_ok, thunder_ok, google_ok
+        );
+
+        if epic_ok && steam_ok && thunder_ok && google_ok {
+            let _ = std::fs::write(&preset_cache, name);
+            return Some((child, label));
+        }
+
+        if google_ok {
+            let score = (epic_ok as u8) + (steam_ok as u8) + (thunder_ok as u8);
+            let is_better = best_preset.as_ref().is_none_or(|(best_score, _, _, _)| score > *best_score);
+            if is_better {
+                best_preset = Some((score, name, args, label));
+            }
+        }
+        let _ = child.kill();
+    }
+
+    let _ = win_cmd("taskkill")
+        .args(&["/F", "/IM", "goodbyedpi.exe"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+
+    let (fb_name, fb_args, fb_label) = match best_preset {
+        Some((_, name, args, label)) => (Some(name), args, label),
+        None => (None, &["-5", "-p", "-q"][..], "preset-5-safe".to_string()),
+    };
+    let mut cmd = win_cmd(gbdpi_bin);
+    if let Some(parent) = gbdpi_bin.parent() {
+        cmd.current_dir(parent);
+    }
+    if let Ok(mut child) = cmd
+        .args(fb_args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    {
+        tokio::time::sleep(tokio::time::Duration::from_millis(250)).await;
+        if matches!(child.try_wait(), Ok(None)) {
+            if let Some(name) = fb_name {
+                let _ = std::fs::write(&preset_cache, name);
+            }
+            return Some((child, fb_label));
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "windows")]
+const DISCORD_HOSTS_START: &str = "# >>> NetFreedom Discord Bypass";
+#[cfg(target_os = "windows")]
+const DISCORD_HOSTS_END: &str = "# <<< NetFreedom Discord Bypass";
+
+#[cfg(target_os = "windows")]
+fn windows_hosts_path() -> PathBuf {
+    let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
+    PathBuf::from(sys_root)
+        .join("System32")
+        .join("drivers")
+        .join("etc")
+        .join("hosts")
+}
+
+#[cfg(target_os = "windows")]
+fn flush_windows_dns() {
+    let _ = win_cmd("ipconfig")
+        .args(&["/flushdns"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+}
+
+#[cfg(target_os = "windows")]
+fn remove_discord_hosts_override() {
+    let path = windows_hosts_path();
+    let Ok(content) = std::fs::read_to_string(&path) else {
+        return;
+    };
+    if !content.contains(DISCORD_HOSTS_START) {
+        return;
+    }
+    let mut kept = Vec::new();
+    let mut in_block = false;
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed == DISCORD_HOSTS_START {
+            in_block = true;
+            continue;
+        }
+        if trimmed == DISCORD_HOSTS_END {
+            in_block = false;
+            continue;
+        }
+        if !in_block {
+            kept.push(line);
+        }
+    }
+    while kept.last().is_some_and(|l| l.trim().is_empty()) {
+        kept.pop();
+    }
+    let updated = if kept.is_empty() {
+        String::new()
+    } else {
+        format!("{}\r\n", kept.join("\r\n"))
+    };
+    if std::fs::write(&path, updated).is_ok() {
+        flush_windows_dns();
+    }
+}
+
+#[cfg(target_os = "windows")]
+async fn apply_discord_hosts_if_needed() -> String {
+    remove_discord_hosts_override();
+
+    // Check whether discord.com already works directly
+    if let Ok(direct_client) = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_millis(1800))
+        .build()
+    {
+        if direct_client.head("https://discord.com").send().await.is_ok() {
+            return "direct".to_string();
+        }
+    }
+
+    // Probe unblocked Cloudflare Anycast edge IPs for Discord
+    let candidate_ips = ["172.67.69.50", "104.21.86.69", "104.26.0.43"];
+    let mut working_ip: Option<&str> = None;
+    for ip_str in candidate_ips {
+        let Ok(ip) = ip_str.parse::<std::net::IpAddr>() else {
+            continue;
+        };
+        let addr = std::net::SocketAddr::new(ip, 443);
+        let Ok(client) = reqwest::Client::builder()
+            .no_proxy()
+            .resolve("discord.com", addr)
+            .timeout(Duration::from_millis(2000))
+            .build()
+        else {
+            continue;
+        };
+        if client.head("https://discord.com").send().await.is_ok() {
+            working_ip = Some(ip_str);
+            break;
+        }
+    }
+
+    let Some(ip) = working_ip else {
+        return "none".to_string();
+    };
+
+    let domains = [
+        "discord.com",
+        "www.discord.com",
+        "canary.discord.com",
+        "ptb.discord.com",
+        "gateway.discord.gg",
+        "updates.discord.com",
+        "dl.discordapp.net",
+        "cdn.discordapp.com",
+        "media.discordapp.net",
+        "images-ext-1.discordapp.net",
+        "images-ext-2.discordapp.net",
+        "status.discord.com",
+        "support.discord.com",
+        "router.discordapp.gg",
+    ];
+
+    let path = windows_hosts_path();
+    let existing = std::fs::read_to_string(&path).unwrap_or_default();
+    let mut out = existing.trim_end().to_string();
+    if !out.is_empty() {
+        out.push_str("\r\n");
+    }
+    out.push_str(DISCORD_HOSTS_START);
+    out.push_str("\r\n");
+    for d in domains {
+        out.push_str(&format!("{} {}\r\n", ip, d));
+    }
+    out.push_str(DISCORD_HOSTS_END);
+    out.push_str("\r\n");
+
+    if std::fs::write(&path, out).is_ok() {
+        flush_windows_dns();
+        ip.to_string()
+    } else {
+        "write-failed".to_string()
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -326,7 +842,7 @@ fn get_system_network_bytes() -> (u64, u64) {
 fn trigger_background_egress_refresh() {
     use std::sync::atomic::Ordering;
     if IS_FETCHING_EGRESS.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
-        tokio::spawn(async move {
+        tauri::async_runtime::spawn(async move {
             let client = reqwest::Client::builder()
                 .timeout(Duration::from_millis(3500))
                 .build()
@@ -550,13 +1066,21 @@ async fn connect_profile(
         .unwrap_or_default();
     let stealth_outbound = node_to_vless_outbound(&active_stealth_node);
 
-    // If auto_pilot mode is selected, run the adaptive network ladder to determine the optimal mode
+    // If auto_pilot mode is selected, use Stealth Tunnel if a custom worker is configured and UDP/captive is restricted,
+    // otherwise default to ByeDPI Desync (works reliably even when WireGuard UDP 2408 is blocked).
     let effective_mode = if mode == "auto_pilot" {
-        let probe = netfreedom_health::evaluate_autopilot_mode().await;
-        match probe.recommended_mode {
-            netfreedom_common::OperatingMode::StealthTunnel => "stealth_tunnel".to_string(),
-            netfreedom_common::OperatingMode::WarpShield => "warp_shield".to_string(),
-            _ => "dpi_desync".to_string(),
+        let has_custom_worker = !active_stealth_node.host.trim().is_empty()
+            && active_stealth_node.host != "cloudflare.com"
+            && !active_stealth_node.uuid.trim().is_empty();
+        if has_custom_worker {
+            let probe = netfreedom_health::evaluate_autopilot_mode().await;
+            if !probe.udp_wireguard_open || probe.captive_portal {
+                "stealth_tunnel".to_string()
+            } else {
+                "dpi_desync".to_string()
+            }
+        } else {
+            "dpi_desync".to_string()
         }
     } else {
         mode.clone()
@@ -715,7 +1239,10 @@ async fn connect_profile(
         let has_admin = is_admin();
         let enable_tun = has_admin;
 
-        if effective_mode == "stealth_tunnel" {
+        let mut using_windivert_only = false;
+        let mut gbdpi_info = String::from("none");
+
+        let mut engine_child = if effective_mode == "stealth_tunnel" {
             if active_stealth_node.host == "cloudflare.com" || active_stealth_node.host.trim().is_empty() {
                 return Err("Stealth Tunnel requires your own Cloudflare Worker URL & UUID. Configure it in Profiles -> Configure Stealth Node, or use WARP Shield / ByeDPI.".to_string());
             }
@@ -736,7 +1263,7 @@ async fn connect_profile(
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
                 .spawn()
-                .map_err(|e| format!("Failed to start Sing-Box Stealth Tunnel: {}", e))?;
+                .map_err(|e| format!("Failed to start Sing-Box Stealth Tunnel: {}", e))?
 
         } else if effective_mode == "warp_shield" {
             let singbox_bin = find_singbox_binary()
@@ -760,104 +1287,118 @@ async fn connect_profile(
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
                 .spawn()
-                .map_err(|e| format!("Failed to start Sing-Box universal engine: {}", e))?;
+                .map_err(|e| format!("Failed to start Sing-Box universal engine: {}", e))?
 
         } else {
             // DPI Desync / Auto-Pilot / Hybrid Stealth mode
+            let mut gbdpi_selected: Option<(std::process::Child, String)> = None;
             if has_admin {
                 if let Some(gbdpi_bin) = find_goodbyedpi_binary() {
-                    let mut cmd = win_cmd(&gbdpi_bin);
-                    if let Some(parent) = gbdpi_bin.parent() {
-                        cmd.current_dir(parent);
-                    }
-                    let _ = cmd
-                        .args(&["-9"])
-                        .stdin(std::process::Stdio::null())
-                        .stdout(std::process::Stdio::null())
-                        .stderr(std::process::Stdio::null())
-                        .spawn();
+                    gbdpi_selected = spawn_best_goodbyedpi(&gbdpi_bin, &temp_dir).await;
                 }
             }
 
-            let ciadpi_bin = find_ciadpi_binary()
-                .ok_or_else(|| "ciadpi.exe binary not found. Please install or place it in the NetFreedom application folder.".to_string())?;
-
-            let mut args = vec![
-                "-i".to_string(),
-                "127.0.0.1".to_string(),
-                "-p".to_string(),
-                local_port.to_string(),
-                "-I".to_string(),
-                "0.0.0.0".to_string(),
-                "-c".to_string(),
-                "4096".to_string(),
-                "-K".to_string(),
-                "tls,http".to_string(),
-                "-s".to_string(),
-                split_pos,
-                "-f".to_string(),
-                "-1".to_string(),
-                "-t".to_string(),
-                fake_ttl.to_string(),
-                "-n".to_string(),
-                "www.google.com".to_string(),
-            ];
-
-            if disorder {
-                args.push("-d".to_string());
-                args.push("1+s".to_string());
+            if let Some((mut child, label)) = gbdpi_selected {
+                if matches!(child.try_wait(), Ok(None)) {
+                    using_windivert_only = true;
+                    gbdpi_info = label;
+                    child
+                } else {
+                    spawn_ciadpi_engine(local_port, &split_pos, fake_ttl, disorder, fake_rst)?
+                }
+            } else {
+                spawn_ciadpi_engine(local_port, &split_pos, fake_ttl, disorder, fake_rst)?
             }
-            if fake_rst {
-                args.push("-r".to_string());
-                args.push("1+s".to_string());
-            }
+        };
 
-            let mut cmd = win_cmd(&ciadpi_bin);
-            if let Some(parent) = ciadpi_bin.parent() {
-                cmd.current_dir(parent);
-            }
-            cmd.args(&args)
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn()
-                .map_err(|e| format!("Failed to start ByeDPI engine: {}", e))?;
+        tokio::time::sleep(tokio::time::Duration::from_millis(250)).await;
+
+        if let Ok(Some(exit_status)) = engine_child.try_wait() {
+            return Err(format!(
+                "Bypass engine ({}) exited unexpectedly with status {}. Check logs or try DPI Desync mode.",
+                effective_mode, exit_status
+            ));
         }
 
-        tokio::time::sleep(tokio::time::Duration::from_millis(200)).await;
+        // Ensure clean DNS state before connecting; only apply NRPT for full-tunnel VPN modes
+        if has_admin {
+            let _ = netfreedom_dns::remove_windows_nrpt();
+        }
 
-        // Set Windows internet proxy via Registry to intercept browser HTTP/HTTPS traffic
-        let proxy_str = format!("socks=127.0.0.1:{}", local_port);
-        let _ = win_cmd("reg")
-            .args(&[
-                "add",
-                "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings",
-                "/v",
-                "ProxyEnable",
-                "/t",
-                "REG_DWORD",
-                "/d",
-                "1",
-                "/f",
-            ])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
-        let _ = win_cmd("reg")
-            .args(&[
-                "add",
-                "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings",
-                "/v",
-                "ProxyServer",
-                "/t",
-                "REG_SZ",
-                "/d",
-                &proxy_str,
-                "/f",
-            ])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
+        let proxy_str = if using_windivert_only {
+            let _ = win_cmd("reg")
+                .args(&[
+                    "add",
+                    "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings",
+                    "/v",
+                    "ProxyEnable",
+                    "/t",
+                    "REG_DWORD",
+                    "/d",
+                    "0",
+                    "/f",
+                ])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+            "windivert-direct".to_string()
+        } else {
+            let http_port = local_port.saturating_add(1);
+            let bridge_ok = ensure_http_to_socks_bridge(http_port, local_port).await;
+
+            // Set Windows internet proxy via Registry to intercept browser HTTP/HTTPS traffic
+            let proxy_str = if bridge_ok {
+                format!("http=127.0.0.1:{};https=127.0.0.1:{};socks=127.0.0.1:{}", http_port, http_port, local_port)
+            } else {
+                format!("socks=127.0.0.1:{}", local_port)
+            };
+            let _ = win_cmd("reg")
+                .args(&[
+                    "add",
+                    "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings",
+                    "/v",
+                    "ProxyEnable",
+                    "/t",
+                    "REG_DWORD",
+                    "/d",
+                    "1",
+                    "/f",
+                ])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+            let _ = win_cmd("reg")
+                .args(&[
+                    "add",
+                    "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings",
+                    "/v",
+                    "ProxyServer",
+                    "/t",
+                    "REG_SZ",
+                    "/d",
+                    &proxy_str,
+                    "/f",
+                ])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+            let _ = win_cmd("reg")
+                .args(&[
+                    "add",
+                    "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings",
+                    "/v",
+                    "ProxyOverride",
+                    "/t",
+                    "REG_SZ",
+                    "/d",
+                    "<local>",
+                    "/f",
+                ])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+            proxy_str
+        };
 
         // Block outbound UDP 443 (QUIC / HTTP/3) so browsers automatically fall back to desynchronized TCP TLS 1.3
         let _ = win_cmd("netsh")
@@ -876,20 +1417,40 @@ async fn connect_profile(
             .stderr(std::process::Stdio::null())
             .status();
 
-        // Enforce Windows WFP Kill Switch & NRPT DNS if elevated and requested
+        let mut discord_route = String::from("none");
+        // Enforce Windows WFP Kill Switch & NRPT DNS only when elevated and using TUN VPN mode
         if has_admin {
             if user_settings.kill_switch_strict {
                 let _ = netfreedom_security::apply_windows_wfp_killswitch("NetFreedom", None, user_settings.allow_lan);
             }
 
-            let dns_servers: &[&str] = match user_settings.dns_preset.as_str() {
-                "quad9" => &["9.9.9.9", "149.112.112.112"],
-                "adguard" => &["94.140.14.14", "94.140.15.15"],
-                "google" => &["8.8.8.8", "8.8.4.4"],
-                _ => &["1.1.1.1", "1.0.0.1"],
-            };
-            let _ = netfreedom_dns::apply_windows_nrpt(dns_servers);
+            if effective_mode == "warp_shield" || effective_mode == "stealth_tunnel" {
+                let dns_servers: &[&str] = match user_settings.dns_preset.as_str() {
+                    "quad9" => &["9.9.9.9", "149.112.112.112"],
+                    "adguard" => &["94.140.14.14", "94.140.15.15"],
+                    "google" => &["8.8.8.8", "8.8.4.4"],
+                    _ => &["1.1.1.1", "1.0.0.1"],
+                };
+                let _ = netfreedom_dns::apply_windows_nrpt(dns_servers);
+            } else {
+                discord_route = apply_discord_hosts_if_needed().await;
+            }
         }
+
+        let _ = std::fs::write(
+            temp_dir.join("connect.log"),
+            format!(
+                "mode={} effective_mode={} pid={:?} admin={} windivert={} gbdpi={} discord_ip={} proxy={}\n",
+                mode,
+                effective_mode,
+                engine_child.id(),
+                has_admin,
+                using_windivert_only,
+                gbdpi_info,
+                discord_route,
+                proxy_str
+            ),
+        );
 
         // Force Windows WinINet cache to refresh immediately (Chrome / Edge / Firefox)
         notify_wininet_proxy_change();
@@ -955,9 +1516,10 @@ async fn disconnect_profile() -> Result<String, String> {
             .stderr(std::process::Stdio::null())
             .status();
 
-        // 4. Remove Windows WFP Kill Switch & NRPT DNS rules
+        // 4. Remove Windows WFP Kill Switch, NRPT DNS rules, and Discord hosts override
         let _ = netfreedom_security::remove_windows_wfp_killswitch();
         let _ = netfreedom_dns::remove_windows_nrpt();
+        remove_discord_hosts_override();
 
         // Force Windows WinINet cache to refresh immediately
         notify_wininet_proxy_change();
@@ -1015,11 +1577,19 @@ fn check_and_prompt_webview2() {
 
 fn main() {
     std::panic::set_hook(Box::new(|info| {
-        let msg = format!("NetFreedom unexpected crash: {}", info);
+        use std::io::Write;
+        let bt = std::backtrace::Backtrace::force_capture();
+        let msg = format!("NetFreedom unexpected crash: {}\nBacktrace:\n{}\n---\n", info, bt);
         eprintln!("{}", msg);
         let temp_dir = std::env::temp_dir().join("NetFreedom");
         let _ = std::fs::create_dir_all(&temp_dir);
-        let _ = std::fs::write(temp_dir.join("crash.log"), &msg);
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(temp_dir.join("crash.log"))
+        {
+            let _ = f.write_all(msg.as_bytes());
+        }
 
         #[cfg(target_os = "windows")]
         unsafe {
@@ -1042,7 +1612,28 @@ fn main() {
     }));
 
     #[cfg(target_os = "windows")]
-    check_and_prompt_webview2();
+    {
+        check_and_prompt_webview2();
+        if matches!(get_connection_status(), ConnectionStatus::Disconnected) {
+            remove_discord_hosts_override();
+            let _ = win_cmd("reg")
+                .args(&[
+                    "add",
+                    "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings",
+                    "/v",
+                    "ProxyEnable",
+                    "/t",
+                    "REG_DWORD",
+                    "/d",
+                    "0",
+                    "/f",
+                ])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+            notify_wininet_proxy_change();
+        }
+    }
 
     tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
