@@ -775,7 +775,7 @@ def _launch_engine(effective_mode: str, dpi_settings=None, stealth_node=None, dn
 
 
 def set_system_proxy():
-    # 1. GNOME
+    # 1. GNOME (do NOT set socks proxy host/port so Chromium uses the HTTP/HTTPS bridge with DoH)
     try:
         subprocess.run(["gsettings", "set", "org.gnome.system.proxy", "use-same-proxy", "false"], check=True)
         subprocess.run(["gsettings", "set", "org.gnome.system.proxy.http", "host", "127.0.0.1"], check=True)
@@ -783,8 +783,8 @@ def set_system_proxy():
         subprocess.run(["gsettings", "set", "org.gnome.system.proxy.http", "enabled", "true"], check=True)
         subprocess.run(["gsettings", "set", "org.gnome.system.proxy.https", "host", "127.0.0.1"], check=True)
         subprocess.run(["gsettings", "set", "org.gnome.system.proxy.https", "port", str(_active_http_port)], check=True)
-        subprocess.run(["gsettings", "set", "org.gnome.system.proxy.socks", "host", "127.0.0.1"], check=True)
-        subprocess.run(["gsettings", "set", "org.gnome.system.proxy.socks", "port", str(_active_socks_port)], check=True)
+        subprocess.run(["gsettings", "set", "org.gnome.system.proxy.socks", "host", ""], capture_output=True)
+        subprocess.run(["gsettings", "set", "org.gnome.system.proxy.socks", "port", "0"], capture_output=True)
         subprocess.run(["gsettings", "set", "org.gnome.system.proxy", "mode", "manual"], check=True)
     except Exception:
         pass
@@ -795,15 +795,37 @@ def set_system_proxy():
             subprocess.run([kwrite, "--file", "kioslaverc", "--group", "Proxy Settings", "--key", "ProxyType", "1"], capture_output=True)
             subprocess.run([kwrite, "--file", "kioslaverc", "--group", "Proxy Settings", "--key", "httpProxy", f"http://127.0.0.1 {_active_http_port}"], capture_output=True)
             subprocess.run([kwrite, "--file", "kioslaverc", "--group", "Proxy Settings", "--key", "httpsProxy", f"http://127.0.0.1 {_active_http_port}"], capture_output=True)
-            subprocess.run([kwrite, "--file", "kioslaverc", "--group", "Proxy Settings", "--key", "socksProxy", f"socks://127.0.0.1 {_active_socks_port}"], capture_output=True)
             break
         except Exception:
             pass
 
-    # Note: Do NOT write ~/.config/environment.d/99-netfreedom.conf because systemd --user
-    # persists those env vars (including socks5h:// which breaks Chromium/Edge) across the entire
-    # desktop session even after NetFreedom disconnects. GNOME gsettings & KDE kioslaverc
-    # update dynamically in real time without poisoning child process environments.
+    # 3. Hyprland / Sway / wlroots / non-GNOME desktops:
+    # Chromium/Edge ignore GNOME gsettings when XDG_CURRENT_DESKTOP != GNOME/KDE.
+    # Export http_proxy/https_proxy (NOT socks5h://) into systemd --user & environment.d
+    # so newly launched Chrome/Edge/Electron apps pick up the 1081 bridge; cleared on disconnect.
+    proxy_url = f"http://127.0.0.1:{_active_http_port}"
+    try:
+        env_dir = Path(os.environ.get("HOME", "")) / ".config" / "environment.d"
+        env_dir.mkdir(parents=True, exist_ok=True)
+        (env_dir / "99-netfreedom.conf").write_text(
+            f"http_proxy={proxy_url}\n"
+            f"https_proxy={proxy_url}\n"
+            f"HTTP_PROXY={proxy_url}\n"
+            f"HTTPS_PROXY={proxy_url}\n",
+            encoding="utf-8",
+        )
+        subprocess.run(
+            [
+                "systemctl", "--user", "set-environment",
+                f"http_proxy={proxy_url}",
+                f"https_proxy={proxy_url}",
+                f"HTTP_PROXY={proxy_url}",
+                f"HTTPS_PROXY={proxy_url}",
+            ],
+            capture_output=True,
+        )
+    except Exception:
+        pass
 
 
 def clear_system_proxy():
