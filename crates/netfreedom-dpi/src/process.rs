@@ -28,6 +28,17 @@ impl DpiSupervisor {
             "127.0.0.1".to_string(),
             "-p".to_string(),
             self.config.local_port.to_string(),
+            "-I".to_string(),
+            "0.0.0.0".to_string(),
+            "-c".to_string(),
+            "4096".to_string(),
+            "-K".to_string(),
+            "tls,http".to_string(),
+            "-T".to_string(),
+            "15".to_string(),
+            "-u".to_string(),
+            "300".to_string(),
+            // Group 1: primary split + fake
             "-s".to_string(),
             self.config.split_pos.clone(),
             "-f".to_string(),
@@ -45,6 +56,17 @@ impl DpiSupervisor {
             args.push("-r".to_string());
             args.push("1+s".to_string());
         }
+
+        // Fallback desync groups triggered automatically on torst/redirect/ssl_err
+        args.extend(
+            [
+                "-A", "torst,redirect,ssl_err", "-s", "1+s", "-d", "2+s",
+                "-A", "torst,redirect,ssl_err", "-f", "-1", "-t", "4", "-r", "1+s",
+                "-A", "torst,redirect,ssl_err", "-o", "1",
+            ]
+            .into_iter()
+            .map(String::from),
+        );
 
         args.push("-F".to_string()); // TCP Fast Open
 
