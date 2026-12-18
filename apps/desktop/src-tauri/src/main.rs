@@ -1505,8 +1505,6 @@ async fn connect_profile(
                 };
                 let _ = netfreedom_dns::apply_windows_nrpt(dns_servers);
             } else {
-                discord_route = apply_discord_hosts_if_needed().await;
-
                 // Stop any previous local redirect DNS and restore stale backup if present
                 if let Ok(mut guard) = REDIRECT_DNS.lock() {
                     if let Some(mut old_srv) = guard.take() {
@@ -1516,39 +1514,57 @@ async fn connect_profile(
                 let dns_backup_path = temp_dir.join("dns_backup.json");
                 netfreedom_dns::redirect_dns::windows_dns::restore_windows_redirect_dns(&dns_backup_path);
 
-                let adapter_upstreams =
-                    netfreedom_dns::redirect_dns::windows_dns::apply_windows_redirect_dns(&dns_backup_path);
-                let mut upstreams: Vec<std::net::SocketAddr> = adapter_upstreams
-                    .into_iter()
-                    .filter_map(|ip| ip.parse::<std::net::IpAddr>().ok())
-                    .map(|ip| std::net::SocketAddr::new(ip, 53))
-                    .collect();
-                for fallback in ["8.8.8.8:53", "1.1.1.1:53"] {
-                    if let Ok(addr) = fallback.parse::<std::net::SocketAddr>() {
-                        if !upstreams.contains(&addr) {
-                            upstreams.push(addr);
+                let best_cf_ip = if discord_fix || riot_fix {
+                    netfreedom_dns::redirect_dns::probe_best_cloudflare_ip().await
+                } else {
+                    std::net::Ipv4Addr::new(104, 16, 0, 1)
+                };
+
+                let mut redirect_dns_started = false;
+                if discord_fix || riot_fix {
+                    let adapter_upstreams =
+                        netfreedom_dns::redirect_dns::windows_dns::apply_windows_redirect_dns(&dns_backup_path);
+                    let mut upstreams: Vec<std::net::SocketAddr> = adapter_upstreams
+                        .into_iter()
+                        .filter_map(|ip| ip.parse::<std::net::IpAddr>().ok())
+                        .map(|ip| std::net::SocketAddr::new(ip, 53))
+                        .collect();
+                    for fallback in ["8.8.8.8:53", "1.1.1.1:53"] {
+                        if let Ok(addr) = fallback.parse::<std::net::SocketAddr>() {
+                            if !upstreams.contains(&addr) {
+                                upstreams.push(addr);
+                            }
                         }
                     }
+
+                    let dns_cfg = netfreedom_dns::RedirectDnsConfig {
+                        redirect_ip: best_cf_ip,
+                        discord_fix,
+                        riot_fix,
+                        upstreams,
+                        ..Default::default()
+                    };
+                    match netfreedom_dns::RedirectDnsServer::start(dns_cfg).await {
+                        Ok(srv) => {
+                            if let Ok(mut guard) = REDIRECT_DNS.lock() {
+                                *guard = Some(srv);
+                            }
+                            redirect_dns_started = true;
+                            remove_discord_hosts_override();
+                            discord_route = format!("redirect-dns:{}", best_cf_ip);
+                        }
+                        Err(_) => {
+                            // Port 53 busy or unavailable; restore adapter DNS so internet stays up
+                            netfreedom_dns::redirect_dns::windows_dns::restore_windows_redirect_dns(&dns_backup_path);
+                        }
+                    }
+                } else {
+                    remove_discord_hosts_override();
                 }
 
-                let best_cf_ip = netfreedom_dns::redirect_dns::probe_best_cloudflare_ip().await;
-                let dns_cfg = netfreedom_dns::RedirectDnsConfig {
-                    redirect_ip: best_cf_ip,
-                    discord_fix,
-                    riot_fix,
-                    upstreams,
-                    ..Default::default()
-                };
-                match netfreedom_dns::RedirectDnsServer::start(dns_cfg).await {
-                    Ok(srv) => {
-                        if let Ok(mut guard) = REDIRECT_DNS.lock() {
-                            *guard = Some(srv);
-                        }
-                    }
-                    Err(_) => {
-                        // Port 53 busy or unavailable; restore adapter DNS so internet stays up
-                        netfreedom_dns::redirect_dns::windows_dns::restore_windows_redirect_dns(&dns_backup_path);
-                    }
+                // Only fall back to static hosts override if discord_fix is enabled and port 53 could not bind
+                if discord_fix && !redirect_dns_started {
+                    discord_route = apply_discord_hosts_if_needed().await;
                 }
             }
         }

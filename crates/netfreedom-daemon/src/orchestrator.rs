@@ -155,7 +155,7 @@ impl NetFreedomOrchestrator {
                     }
                     OperatingMode::DpiDesync | _ => {
                         let dpi_cfg = profile.dpi_config.clone().unwrap_or_default();
-                        let ciadpi_path = PathBuf::from("./third_party/byedpi/ciadpi");
+                        let ciadpi_path = find_ciadpi_binary();
                         self.connect_dpi(dpi_cfg, ciadpi_path, format!("Auto-Pilot ({})", profile.name)).await?;
                     }
                 }
@@ -173,7 +173,7 @@ impl NetFreedomOrchestrator {
             }
             OperatingMode::DpiDesync | _ => {
                 let dpi_cfg = profile.dpi_config.clone().unwrap_or_default();
-                let ciadpi_path = PathBuf::from("./third_party/byedpi/ciadpi");
+                let ciadpi_path = find_ciadpi_binary();
                 self.connect_dpi(dpi_cfg, ciadpi_path, profile.name.clone()).await?;
             }
         }
@@ -206,4 +206,28 @@ impl NetFreedomOrchestrator {
         info!("System state cleanly restored");
         Ok(())
     }
+}
+
+fn find_ciadpi_binary() -> PathBuf {
+    let mut candidates = Vec::new();
+    let bin_name = if cfg!(target_os = "windows") { "ciadpi.exe" } else { "ciadpi" };
+
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join(bin_name));
+            candidates.push(dir.join("third_party").join("byedpi").join(bin_name));
+        }
+    }
+    if let Ok(cur) = std::env::current_dir() {
+        candidates.push(cur.join("third_party").join("byedpi").join(bin_name));
+        candidates.push(cur.join(bin_name));
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        candidates.push(PathBuf::from(home).join(".local").join("bin").join(bin_name));
+    }
+    candidates.push(PathBuf::from("/usr/local/bin").join(bin_name));
+    candidates.push(PathBuf::from("/usr/bin").join(bin_name));
+    candidates.push(PathBuf::from(bin_name));
+
+    candidates.into_iter().find(|p| p.exists()).unwrap_or_else(|| PathBuf::from(bin_name))
 }

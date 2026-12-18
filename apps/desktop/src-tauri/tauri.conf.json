@@ -26,6 +26,11 @@
   "bundle": {
     "active": true,
     "targets": ["nsis"],
+    "resources": [
+      "../../../third_party/goodbyedpi/*",
+      "../../../third_party/byedpi/ciadpi*",
+      "../../../third_party/sing-box/*"
+    ],
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",

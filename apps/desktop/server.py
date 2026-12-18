@@ -383,13 +383,13 @@ def run_http_to_socks_bridge():
         global _bridge_running
         try:
             srv = await asyncio.start_server(
-                handle_client, "127.0.0.1", HTTP_PROXY_PORT, reuse_address=True, backlog=512
+                handle_client, "127.0.0.1", _active_http_port, reuse_address=True, backlog=512
             )
             _bridge_running = True
             async with srv:
                 await srv.serve_forever()
         except Exception as e:
-            print(f"[-] Asyncio bridge error on {HTTP_PROXY_PORT}: {e}")
+            print(f"[-] Asyncio bridge error on {_active_http_port}: {e}")
             _bridge_running = False
 
     loop = asyncio.new_event_loop()
@@ -779,12 +779,12 @@ def set_system_proxy():
     try:
         subprocess.run(["gsettings", "set", "org.gnome.system.proxy", "use-same-proxy", "false"], check=True)
         subprocess.run(["gsettings", "set", "org.gnome.system.proxy.http", "host", "127.0.0.1"], check=True)
-        subprocess.run(["gsettings", "set", "org.gnome.system.proxy.http", "port", str(HTTP_PROXY_PORT)], check=True)
+        subprocess.run(["gsettings", "set", "org.gnome.system.proxy.http", "port", str(_active_http_port)], check=True)
         subprocess.run(["gsettings", "set", "org.gnome.system.proxy.http", "enabled", "true"], check=True)
         subprocess.run(["gsettings", "set", "org.gnome.system.proxy.https", "host", "127.0.0.1"], check=True)
-        subprocess.run(["gsettings", "set", "org.gnome.system.proxy.https", "port", str(HTTP_PROXY_PORT)], check=True)
+        subprocess.run(["gsettings", "set", "org.gnome.system.proxy.https", "port", str(_active_http_port)], check=True)
         subprocess.run(["gsettings", "set", "org.gnome.system.proxy.socks", "host", "127.0.0.1"], check=True)
-        subprocess.run(["gsettings", "set", "org.gnome.system.proxy.socks", "port", str(SOCKS_PORT)], check=True)
+        subprocess.run(["gsettings", "set", "org.gnome.system.proxy.socks", "port", str(_active_socks_port)], check=True)
         subprocess.run(["gsettings", "set", "org.gnome.system.proxy", "mode", "manual"], check=True)
     except Exception:
         pass
@@ -793,9 +793,9 @@ def set_system_proxy():
     for kwrite in ("kwriteconfig6", "kwriteconfig5"):
         try:
             subprocess.run([kwrite, "--file", "kioslaverc", "--group", "Proxy Settings", "--key", "ProxyType", "1"], capture_output=True)
-            subprocess.run([kwrite, "--file", "kioslaverc", "--group", "Proxy Settings", "--key", "httpProxy", f"http://127.0.0.1 {HTTP_PROXY_PORT}"], capture_output=True)
-            subprocess.run([kwrite, "--file", "kioslaverc", "--group", "Proxy Settings", "--key", "httpsProxy", f"http://127.0.0.1 {HTTP_PROXY_PORT}"], capture_output=True)
-            subprocess.run([kwrite, "--file", "kioslaverc", "--group", "Proxy Settings", "--key", "socksProxy", f"socks://127.0.0.1 {SOCKS_PORT}"], capture_output=True)
+            subprocess.run([kwrite, "--file", "kioslaverc", "--group", "Proxy Settings", "--key", "httpProxy", f"http://127.0.0.1 {_active_http_port}"], capture_output=True)
+            subprocess.run([kwrite, "--file", "kioslaverc", "--group", "Proxy Settings", "--key", "httpsProxy", f"http://127.0.0.1 {_active_http_port}"], capture_output=True)
+            subprocess.run([kwrite, "--file", "kioslaverc", "--group", "Proxy Settings", "--key", "socksProxy", f"socks://127.0.0.1 {_active_socks_port}"], capture_output=True)
             break
         except Exception:
             pass
@@ -940,7 +940,7 @@ def watchdog_loop():
             port_ok = False
             if alive:
                 try:
-                    s = socket.create_connection(("127.0.0.1", SOCKS_PORT), timeout=1.5)
+                    s = socket.create_connection(("127.0.0.1", _active_socks_port), timeout=1.5)
                     s.close()
                     port_ok = True
                 except Exception:
@@ -950,7 +950,8 @@ def watchdog_loop():
                 reason = "sleep/wake" if woke_from_sleep else ("unresponsive port" if alive else "dead process")
                 print(f"[!] Watchdog recovering {_active_mode} ({reason})...")
                 try:
-                    _launch_engine(_active_mode, _active_dpi_settings, _active_stealth_node)
+                    cur_dns_port = _redirect_dns_server.port if _redirect_dns_server else 5353
+                    _launch_engine(_active_mode, _active_dpi_settings, _active_stealth_node, dns_port=cur_dns_port)
                 except Exception as e:
                     print(f"[-] Watchdog restart failed: {e}")
 
