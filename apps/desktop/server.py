@@ -13,7 +13,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-from redirect_dns import RedirectDnsServer, matches_suffix, DISCORD_SUFFIXES, RIOT_SUFFIXES
+from redirect_dns import RedirectDnsServer, matches_suffix, race_upstreams, DISCORD_SUFFIXES, RIOT_SUFFIXES
 
 UI_PORT = 1420
 HTTP_PROXY_PORT = 1081
@@ -275,10 +275,27 @@ def run_http_to_socks_bridge():
                 rest = req.split(b"\r\n", 1)[1] if b"\r\n" in req else b""
                 initial_payload = f"{method} {rel_path} {parts[2] if len(parts) > 2 else 'HTTP/1.1'}\r\n".encode("utf-8") + rest
 
-            # Redirect Discord / Riot CDN hostnames to unblocked Cloudflare edge IP
-            # before handing off to SOCKS5 (avoids ISP DNS poisoning on browsers).
+            # Redirect Discord / Riot CDN hostnames to unblocked Cloudflare edge IP,
+            # and resolve other hostnames via parallel upstream DNS racing so ciadpi
+            # never stalls on poisoned/slow router DNS.
             if matches_suffix(host, DISCORD_SUFFIXES) or matches_suffix(host, RIOT_SUFFIXES):
                 host = "104.16.0.1"
+            else:
+                try:
+                    socket.inet_aton(host)
+                except OSError:
+                    q_name = b"".join(bytes([len(p)]) + p.encode("ascii") for p in host.split(".") if p) + b"\x00"
+                    q_pkt = b"\x4e\x46\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00" + q_name + b"\x00\x01\x00\x01"
+                    dns_resp = await asyncio.get_event_loop().run_in_executor(
+                        None, race_upstreams, q_pkt, [get_dns_server_from_settings(), "8.8.8.8", "1.1.1.1"], 1200
+                    )
+                    if dns_resp and len(dns_resp) >= 16:
+                        # Extract last A record IPv4 if RDLENGTH == 4
+                        if dns_resp[-6:-4] == b"\x00\x04" and (dns_resp[3] & 0x0F) == 0:
+                            try:
+                                host = socket.inet_ntoa(dns_resp[-4:])
+                            except OSError:
+                                pass
 
             s_reader, s_writer = await asyncio.wait_for(
                 asyncio.open_connection("127.0.0.1", SOCKS_PORT), timeout=8.0
@@ -595,16 +612,15 @@ def _launch_engine(effective_mode: str, dpi_settings=None, stealth_node=None):
         # DPI Desync (ByeDPI): tuned with high max-conn (-c 4096) and TLS/HTTP protocol filter (-K tls,http)
         # so P2P/torrent handshakes and high-concurrency downloads are not corrupted or exhausted.
         split_pos = "1"
-        fake_ttl = "3"
+        fake_ttl = "4"
         if dpi_settings:
             split_pos = dpi_settings.get("split_pos", "1")
-            fake_ttl = str(dpi_settings.get("fake_ttl", 3))
+            fake_ttl = str(dpi_settings.get("fake_ttl", 4))
 
         cmd = [
             str(CIADPI_BIN),
             "-i", "127.0.0.1",
             "-p", str(SOCKS_PORT),
-            "-I", "0.0.0.0",
             "-c", "4096",
             "-K", "tls,http",
             "-T", "15",

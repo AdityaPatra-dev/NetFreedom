@@ -32,7 +32,12 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
             "-K", "tls,http",
             "-s", "1",
             "-d", "1+s",
-            "-r", "1+s"
+            "-r", "1+s",
+            "-A", "torst,redirect,ssl_err",
+            "-s", "1+s",
+            "-d", "2+s",
+            "-A", "torst,redirect,ssl_err",
+            "-o", "1"
         ]
         startByeDpiThread(args: byedpiArgs)
 

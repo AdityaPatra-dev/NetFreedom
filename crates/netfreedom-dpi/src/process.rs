@@ -28,8 +28,6 @@ impl DpiSupervisor {
             "127.0.0.1".to_string(),
             "-p".to_string(),
             self.config.local_port.to_string(),
-            "-I".to_string(),
-            "0.0.0.0".to_string(),
             "-c".to_string(),
             "4096".to_string(),
             "-K".to_string(),

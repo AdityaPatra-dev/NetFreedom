@@ -2,7 +2,7 @@ package org.netfreedom.app.data
 
 data class DpiConfig(
     val splitPos: String = "1",
-    val fakeTtl: Int = 3,
+    val fakeTtl: Int = 4,
     val fakeSni: String = "cloudflare.com",
     val splitHttpReq: Boolean = true,
     val autoDesync: Boolean = true,
@@ -10,13 +10,14 @@ data class DpiConfig(
     val tcpFastOpen: Boolean = false
 ) {
     fun toCliArgs(listenIp: String = "127.0.0.1", listenPort: Int = 1080): List<String> {
-        val args = mutableListOf<String>()
-        args.add("-i")
-        args.add(listenIp)
-        args.add("-p")
-        args.add(listenPort.toString())
-        args.add("-I")
-        args.add("0.0.0.0")
+        val args = mutableListOf(
+            "-i", listenIp,
+            "-p", listenPort.toString(),
+            "-c", "4096",
+            "-K", "tls,http",
+            "-T", "15",
+            "-u", "300"
+        )
 
         if (splitPos.isNotEmpty()) {
             args.add("-s")
@@ -33,6 +34,15 @@ data class DpiConfig(
         if (fakeSni.isNotEmpty() && ttlModifier == 0) {
             args.add("-d")
             args.add("1+s")
+        }
+        if (autoDesync) {
+            args.addAll(
+                listOf(
+                    "-A", "torst,redirect,ssl_err", "-s", "1+s", "-d", "2+s",
+                    "-A", "torst,redirect,ssl_err", "-f", "-1", "-t", "4", "-r", "1+s",
+                    "-A", "torst,redirect,ssl_err", "-o", "1"
+                )
+            )
         }
         if (tcpFastOpen) {
             args.add("-F")
