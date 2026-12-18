@@ -97,14 +97,6 @@ jobs:
           cache: 'npm'
           cache-dependency-path: apps/desktop/package-lock.json
 
-      - name: Build Windows Desktop GUI
-        shell: pwsh
-        run: |
-          cd apps/desktop
-          npm ci
-          npx tauri build --no-bundle
-          cd ../..
-
       - name: Download Signed Wintun Driver
         shell: pwsh
         run: |
@@ -119,6 +111,24 @@ jobs:
           Expand-Archive "sing-box.zip" -DestinationPath "sing-box-extracted"
           New-Item -ItemType Directory -Path "third_party\sing-box\windows" -Force | Out-Null
           Copy-Item "sing-box-extracted\sing-box-*\sing-box.exe" "third_party\sing-box\windows\sing-box.exe"
+
+      - name: Ensure GoodbyeDPI Binary (Windows)
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "third_party\goodbyedpi\goodbyedpi.exe")) {
+            Invoke-WebRequest -Uri "https://github.com/ValdikSS/GoodbyeDPI/releases/download/0.2.3rc3/goodbyedpi-0.2.3rc3-2.zip" -OutFile "gdpi.zip"
+            Expand-Archive "gdpi.zip" -DestinationPath "gdpi-extracted"
+            New-Item -ItemType Directory -Path "third_party\goodbyedpi" -Force | Out-Null
+            Copy-Item "gdpi-extracted\goodbyedpi-0.2.3rc3-2\x86_64\goodbyedpi.exe" "third_party\goodbyedpi\goodbyedpi.exe" -Force
+          }
+
+      - name: Build Windows Desktop GUI
+        shell: pwsh
+        run: |
+          cd apps/desktop
+          npm ci
+          npx tauri build --no-bundle
+          cd ../..
 
       - name: Package Windows ZIP Bundle
         shell: pwsh
