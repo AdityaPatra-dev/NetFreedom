@@ -13,7 +13,15 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-from redirect_dns import RedirectDnsServer, matches_suffix, race_upstreams, DISCORD_SUFFIXES, RIOT_SUFFIXES
+from redirect_dns import (
+    RedirectDnsServer,
+    matches_suffix,
+    race_upstreams,
+    extract_first_ipv4_from_dns,
+    probe_best_cloudflare_ip,
+    DISCORD_SUFFIXES,
+    RIOT_SUFFIXES,
+)
 
 UI_PORT = 1420
 HTTP_PROXY_PORT = 1081
@@ -38,6 +46,9 @@ _active_mode = "dpi_desync"
 _active_dpi_settings = None
 _active_stealth_node = None
 _redirect_dns_server = None
+_active_socks_port = SOCKS_PORT
+_active_http_port = HTTP_PROXY_PORT
+_active_redirect_ip = "104.16.0.1"
 
 _cached_egress = {"ip": None, "country": None, "colo": None, "ts": 0, "fetching": False}
 _cached_latency_ms = 38.5
@@ -151,9 +162,16 @@ def get_or_register_warp_account() -> dict:
                     with urllib.request.urlopen(req, timeout=5) as resp:
                         reg = json.loads(resp.read().decode("utf-8"))
                 except Exception:
-                    # Direct TLS to api.cloudflareclient.com is blocked by DPI: spawn ephemeral ciadpi on 19088
+                    # Direct TLS to api.cloudflareclient.com is blocked by DPI: spawn ephemeral ciadpi on a free port
+                    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as tmp_s:
+                        tmp_s.bind(("127.0.0.1", 0))
+                        eph_port = tmp_s.getsockname()[1]
                     ephemeral = subprocess.Popen(
-                        [str(CIADPI_BIN), "-i", "127.0.0.1", "-p", "19088", "-I", "0.0.0.0", "-s", "1", "-f", "-1", "-t", "3"],
+                        [
+                            str(CIADPI_BIN), "-i", "127.0.0.1", "-p", str(eph_port),
+                            "-s", "1", "-f", "-1", "-t", "4",
+                            "-A", "torst,redirect,ssl_err", "-s", "1+s", "-d", "2+s",
+                        ],
                         stdout=subprocess.DEVNULL,
                         stderr=subprocess.DEVNULL,
                     )
@@ -162,7 +180,7 @@ def get_or_register_warp_account() -> dict:
                         c_res = subprocess.run(
                             [
                                 "curl", "-s", "-X", "POST",
-                                "--socks5-hostname", "127.0.0.1:19088",
+                                "--socks5-hostname", f"127.0.0.1:{eph_port}",
                                 "--connect-timeout", "8",
                                 "-H", "Content-Type: application/json",
                                 "-H", "User-Agent: okhttp/3.12.1",
@@ -275,11 +293,11 @@ def run_http_to_socks_bridge():
                 rest = req.split(b"\r\n", 1)[1] if b"\r\n" in req else b""
                 initial_payload = f"{method} {rel_path} {parts[2] if len(parts) > 2 else 'HTTP/1.1'}\r\n".encode("utf-8") + rest
 
-            # Redirect Discord / Riot CDN hostnames to unblocked Cloudflare edge IP,
+            # Redirect Discord / Riot CDN hostnames to fastest reachable Cloudflare edge IP,
             # and resolve other hostnames via parallel upstream DNS racing so ciadpi
             # never stalls on poisoned/slow router DNS.
             if matches_suffix(host, DISCORD_SUFFIXES) or matches_suffix(host, RIOT_SUFFIXES):
-                host = "104.16.0.1"
+                host = _active_redirect_ip
             else:
                 try:
                     socket.inet_aton(host)
@@ -289,16 +307,12 @@ def run_http_to_socks_bridge():
                     dns_resp = await asyncio.get_event_loop().run_in_executor(
                         None, race_upstreams, q_pkt, [get_dns_server_from_settings(), "8.8.8.8", "1.1.1.1"], 1200
                     )
-                    if dns_resp and len(dns_resp) >= 16:
-                        # Extract last A record IPv4 if RDLENGTH == 4
-                        if dns_resp[-6:-4] == b"\x00\x04" and (dns_resp[3] & 0x0F) == 0:
-                            try:
-                                host = socket.inet_ntoa(dns_resp[-4:])
-                            except OSError:
-                                pass
+                    resolved_ip = extract_first_ipv4_from_dns(dns_resp) if dns_resp else None
+                    if resolved_ip:
+                        host = resolved_ip
 
             s_reader, s_writer = await asyncio.wait_for(
-                asyncio.open_connection("127.0.0.1", SOCKS_PORT), timeout=8.0
+                asyncio.open_connection("127.0.0.1", _active_socks_port), timeout=8.0
             )
             s_sock = s_writer.get_extra_info("socket")
             if s_sock:
@@ -484,7 +498,7 @@ def fetch_egress_info():
     return _cached_egress
 
 
-def _launch_engine(effective_mode: str, dpi_settings=None, stealth_node=None):
+def _launch_engine(effective_mode: str, dpi_settings=None, stealth_node=None, dns_port: int = 5353):
     subprocess.run(["pkill", "-9", "-x", "ciadpi"], capture_output=True)
     subprocess.run(["pkill", "-9", "-x", "sing-box"], capture_output=True)
     time.sleep(0.1)
@@ -495,6 +509,7 @@ def _launch_engine(effective_mode: str, dpi_settings=None, stealth_node=None):
     dns_ip = get_dns_server_from_settings()
     mtu_val = int(settings.get("mtu") or 1280)
     use_tun = has_tun_capability()
+    socks_port = int((dpi_settings or {}).get("local_port") or SOCKS_PORT)
 
     inbounds = []
     if use_tun:
@@ -620,7 +635,7 @@ def _launch_engine(effective_mode: str, dpi_settings=None, stealth_node=None):
         cmd = [
             str(CIADPI_BIN),
             "-i", "127.0.0.1",
-            "-p", str(SOCKS_PORT),
+            "-p", str(socks_port),
             "-c", "4096",
             "-K", "tls,http",
             "-T", "15",
@@ -648,7 +663,6 @@ def _launch_engine(effective_mode: str, dpi_settings=None, stealth_node=None):
         # If TUN capability (root or cap_net_admin on sing-box) is available,
         # also bridge system-wide non-proxy traffic through sing-box TUN -> ciadpi SOCKS5.
         if use_tun and SINGBOX_BIN.exists():
-            local_dns_port = 53 if os.geteuid() == 0 else 5353
             tun_conf = {
                 "log": {"level": "warn"},
                 "dns": {
@@ -657,7 +671,7 @@ def _launch_engine(effective_mode: str, dpi_settings=None, stealth_node=None):
                             "type": "udp",
                             "tag": "local-redirect-dns",
                             "server": "127.0.0.1",
-                            "server_port": local_dns_port,
+                            "server_port": dns_port,
                             "detour": "direct-out",
                         }
                     ]
@@ -679,7 +693,7 @@ def _launch_engine(effective_mode: str, dpi_settings=None, stealth_node=None):
                         "type": "socks",
                         "tag": "byedpi-out",
                         "server": "127.0.0.1",
-                        "server_port": SOCKS_PORT,
+                        "server_port": socks_port,
                         "version": "5",
                     },
                     {"type": "direct", "tag": "direct-out"},
@@ -758,7 +772,7 @@ def clear_system_proxy():
 
 
 def start_bypass(mode="auto_pilot", dpi_settings=None, stealth_node=None):
-    global _bridge_running, _desired_connected, _active_mode, _active_dpi_settings, _active_stealth_node, _redirect_dns_server
+    global _bridge_running, _desired_connected, _active_mode, _active_dpi_settings, _active_stealth_node, _redirect_dns_server, _active_socks_port, _active_http_port, _active_redirect_ip
 
     effective_mode = mode
     if mode == "auto_pilot":
@@ -785,26 +799,44 @@ def start_bypass(mode="auto_pilot", dpi_settings=None, stealth_node=None):
             effective_mode = "dpi_desync"
 
     with _state_lock:
-        _launch_engine(effective_mode, dpi_settings=dpi_settings, stealth_node=stealth_node)
-        _active_mode = effective_mode
-        _active_dpi_settings = dpi_settings
-        _active_stealth_node = stealth_node
-        _desired_connected = True
+        _active_socks_port = int((dpi_settings or {}).get("local_port") or SOCKS_PORT)
+        _active_http_port = HTTP_PROXY_PORT if _active_socks_port == SOCKS_PORT else _active_socks_port + 1
+        _active_redirect_ip = probe_best_cloudflare_ip()
 
+        dns_port = 5353
         if effective_mode == "dpi_desync":
             if _redirect_dns_server is not None:
                 _redirect_dns_server.stop()
             discord_fix = True if not dpi_settings else bool(dpi_settings.get("discord_fix", True))
             riot_fix = True if not dpi_settings else bool(dpi_settings.get("riot_fix", True))
+            desired_port = 53 if os.geteuid() == 0 else 5353
             dns_srv = RedirectDnsServer(
                 bind_ip="127.0.0.1",
-                port=53 if os.geteuid() == 0 else 5353,
+                port=desired_port,
+                redirect_ip=_active_redirect_ip,
                 discord_fix=discord_fix,
                 riot_fix=riot_fix,
                 upstreams=[get_dns_server_from_settings(), "8.8.8.8", "1.1.1.1"],
             )
-            if dns_srv.start():
+            if not dns_srv.start() and desired_port != 0:
+                dns_srv = RedirectDnsServer(
+                    bind_ip="127.0.0.1",
+                    port=0,
+                    redirect_ip=_active_redirect_ip,
+                    discord_fix=discord_fix,
+                    riot_fix=riot_fix,
+                    upstreams=[get_dns_server_from_settings(), "8.8.8.8", "1.1.1.1"],
+                )
+                dns_srv.start()
+            if dns_srv.running:
                 _redirect_dns_server = dns_srv
+                dns_port = dns_srv.port
+
+        _launch_engine(effective_mode, dpi_settings=dpi_settings, stealth_node=stealth_node, dns_port=dns_port)
+        _active_mode = effective_mode
+        _active_dpi_settings = dpi_settings
+        _active_stealth_node = stealth_node
+        _desired_connected = True
 
     if not _bridge_running:
         t = threading.Thread(target=run_http_to_socks_bridge, daemon=True)
@@ -879,8 +911,8 @@ def test_blocked_sites():
         urllib.request.build_opener(
             urllib.request.ProxyHandler(
                 {
-                    "http": f"http://127.0.0.1:{HTTP_PROXY_PORT}",
-                    "https": f"http://127.0.0.1:{HTTP_PROXY_PORT}",
+                    "http": f"http://127.0.0.1:{_active_http_port}",
+                    "https": f"http://127.0.0.1:{_active_http_port}",
                 }
             )
         )

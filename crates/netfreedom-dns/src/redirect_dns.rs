@@ -20,6 +20,40 @@ pub const DISCORD_SUFFIXES: &[&str] = &[
 
 pub const RIOT_SUFFIXES: &[&str] = &["riotcdn.net"];
 
+pub const CLOUDFLARE_EDGE_CANDIDATES: &[Ipv4Addr] = &[
+    Ipv4Addr::new(104, 16, 0, 1),
+    Ipv4Addr::new(172, 67, 69, 50),
+    Ipv4Addr::new(104, 21, 86, 69),
+    Ipv4Addr::new(104, 26, 0, 43),
+    Ipv4Addr::new(104, 16, 132, 229),
+];
+
+/// Concurrently probes candidate Cloudflare Anycast IPs on TCP 443 and returns
+/// the fastest reachable one (falling back to 104.16.0.1 if all fail).
+pub async fn probe_best_cloudflare_ip() -> Ipv4Addr {
+    let mut handles = Vec::with_capacity(CLOUDFLARE_EDGE_CANDIDATES.len());
+    for &ip in CLOUDFLARE_EDGE_CANDIDATES {
+        handles.push(tokio::spawn(async move {
+            let start = Instant::now();
+            let addr = SocketAddr::new(IpAddr::V4(ip), 443);
+            match tokio::time::timeout(Duration::from_millis(1500), tokio::net::TcpStream::connect(addr)).await {
+                Ok(Ok(_)) => Some((start.elapsed(), ip)),
+                _ => None,
+            }
+        }));
+    }
+
+    let mut best: Option<(Duration, Ipv4Addr)> = None;
+    for h in handles {
+        if let Ok(Some((elapsed, ip))) = h.await {
+            if best.is_none_or(|(b_dur, _)| elapsed < b_dur) {
+                best = Some((elapsed, ip));
+            }
+        }
+    }
+    best.map(|(_, ip)| ip).unwrap_or(Ipv4Addr::new(104, 16, 0, 1))
+}
+
 #[derive(Debug, Clone)]
 pub struct RedirectDnsConfig {
     pub bind_addr: SocketAddr,

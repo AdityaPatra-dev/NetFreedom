@@ -46,6 +46,82 @@ def matches_suffix(name: str, suffixes: Sequence[str]) -> bool:
     return any(lower == s or lower.endswith("." + s) for s in suffixes)
 
 
+def _skip_dns_name(pkt: bytes, off: int) -> Optional[int]:
+    """Advances `off` past a DNS name (supporting compression pointers)."""
+    jumps = 0
+    while off < len(pkt):
+        ln = pkt[off]
+        if ln == 0:
+            return off + 1
+        if (ln & 0xC0) == 0xC0:
+            return off + 2 if off + 2 <= len(pkt) else None
+        if ln > 63 or off + 1 + ln > len(pkt):
+            return None
+        off += 1 + ln
+        jumps += 1
+        if jumps > 128:
+            return None
+    return None
+
+
+def extract_first_ipv4_from_dns(resp: bytes) -> Optional[str]:
+    """Parses a raw DNS response and returns the first A (IPv4) answer address."""
+    if len(resp) < 12 or (resp[3] & 0x0F) != 0:
+        return None
+    qdcount = (resp[4] << 8) | resp[5]
+    ancount = (resp[6] << 8) | resp[7]
+    if ancount == 0:
+        return None
+
+    off = 12
+    for _ in range(qdcount):
+        nxt = _skip_dns_name(resp, off)
+        if nxt is None or nxt + 4 > len(resp):
+            return None
+        off = nxt + 4
+
+    for _ in range(ancount):
+        nxt = _skip_dns_name(resp, off)
+        if nxt is None or nxt + 10 > len(resp):
+            return None
+        rtype = (resp[nxt] << 8) | resp[nxt + 1]
+        rclass = (resp[nxt + 2] << 8) | resp[nxt + 3]
+        rdlen = (resp[nxt + 8] << 8) | resp[nxt + 9]
+        rdata_off = nxt + 10
+        if rdata_off + rdlen > len(resp):
+            return None
+        if rtype == 1 and rclass == 1 and rdlen == 4:
+            return socket.inet_ntoa(resp[rdata_off : rdata_off + 4])
+        off = rdata_off + rdlen
+    return None
+
+
+def probe_best_cloudflare_ip(
+    candidates: Sequence[str] = (
+        "104.16.0.1",
+        "172.67.69.50",
+        "104.21.86.69",
+        "104.26.0.43",
+        "104.16.132.229",
+    ),
+    timeout_s: float = 1.5,
+) -> str:
+    """Concurrently probes Cloudflare Anycast IPs on TCP 443 and returns the fastest reachable one."""
+    import concurrent.futures
+
+    def _probe(ip: str) -> Tuple[float, str]:
+        t0 = time.monotonic()
+        try:
+            with socket.create_connection((ip, 443), timeout=timeout_s):
+                return (time.monotonic() - t0, ip)
+        except OSError:
+            return (9999.0, ip)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(candidates)) as pool:
+        best_t, best_ip = min(pool.map(_probe, candidates), key=lambda x: x[0])
+        return best_ip if best_t < 9999.0 else candidates[0]
+
+
 def build_redirect_answer(query: bytes, qend: int, qtype: int, redirect_ip: str = "104.16.0.1") -> bytes:
     """Builds a DNS NOERROR response: A -> redirect_ip (TTL 60s), AAAA/other -> 0 answers."""
     is_a = qtype == 1

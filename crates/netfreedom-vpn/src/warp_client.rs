@@ -147,7 +147,11 @@ pub async fn register_warp_account(client: &reqwest::Client) -> anyhow::Result<W
             let mut registered_val = None;
 
             if let Some(ciadpi_bin) = find_ciadpi_binary() {
-                let ephemeral_port: u16 = 19088;
+                let ephemeral_port: u16 = std::net::TcpListener::bind("127.0.0.1:0")
+                    .ok()
+                    .and_then(|l| l.local_addr().ok())
+                    .map(|a| a.port())
+                    .unwrap_or(19088);
                 let mut cmd = std::process::Command::new(&ciadpi_bin);
                 #[cfg(target_os = "windows")]
                 {
@@ -157,10 +161,12 @@ pub async fn register_warp_account(client: &reqwest::Client) -> anyhow::Result<W
                 cmd.args(&[
                     "-i", "127.0.0.1",
                     "-p", &ephemeral_port.to_string(),
-                    "-I", "0.0.0.0",
                     "-s", "1",
                     "-f", "-1",
-                    "-t", "3",
+                    "-t", "4",
+                    "-A", "torst,redirect,ssl_err",
+                    "-s", "1+s",
+                    "-d", "2+s",
                 ])
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())

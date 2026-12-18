@@ -1531,7 +1531,9 @@ async fn connect_profile(
                     }
                 }
 
+                let best_cf_ip = netfreedom_dns::redirect_dns::probe_best_cloudflare_ip().await;
                 let dns_cfg = netfreedom_dns::RedirectDnsConfig {
+                    redirect_ip: best_cf_ip,
                     discord_fix,
                     riot_fix,
                     upstreams,
