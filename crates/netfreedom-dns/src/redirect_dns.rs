@@ -165,12 +165,71 @@ async fn handle_dns_packet(
         }
     }
 
-    // Parallel upstream racing: send to all upstreams simultaneously, return first valid reply
-    if let Some(resp) = race_upstreams(&pkt, &cfg.upstreams).await {
+    // Parallel upstream racing: race UDP-53 upstreams and DoH (TCP 443) simultaneously
+    let udp_fut = race_upstreams(&pkt, &cfg.upstreams);
+    let doh_fut = race_doh_upstreams(&pkt);
+    let resp = tokio::select! {
+        r = udp_fut => match r {
+            Some(v) => Some(v),
+            None => race_doh_upstreams(&pkt).await,
+        },
+        r = doh_fut => match r {
+            Some(v) => Some(v),
+            None => race_upstreams(&pkt, &cfg.upstreams).await,
+        },
+    };
+    if let Some(resp) = resp {
         let _ = server_sock.send_to(&resp, client).await;
     } else {
-        warn!("All upstream DNS servers timed out for query");
+        warn!("All upstream DNS and DoH servers timed out for query");
     }
+}
+
+async fn race_doh_upstreams(pkt: &[u8]) -> Option<Vec<u8>> {
+    if pkt.len() < 12 {
+        return None;
+    }
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_millis(2500))
+        .build()
+        .ok()?;
+    let urls = [
+        "https://1.1.1.1/dns-query",
+        "https://8.8.8.8/dns-query",
+        "https://9.9.9.9/dns-query",
+    ];
+    let mut handles = Vec::with_capacity(urls.len());
+    for url in urls {
+        let c = client.clone();
+        let body = pkt.to_vec();
+        let id0 = pkt[0];
+        let id1 = pkt[1];
+        handles.push(tokio::spawn(async move {
+            let res = c
+                .post(url)
+                .header("Content-Type", "application/dns-message")
+                .header("Accept", "application/dns-message")
+                .body(body)
+                .send()
+                .await
+                .ok()?;
+            if !res.status().is_success() {
+                return None;
+            }
+            let bytes = res.bytes().await.ok()?;
+            if bytes.len() >= 12 && bytes[0] == id0 && bytes[1] == id1 {
+                Some(bytes.to_vec())
+            } else {
+                None
+            }
+        }));
+    }
+    for h in handles {
+        if let Ok(Some(ans)) = h.await {
+            return Some(ans);
+        }
+    }
+    None
 }
 
 async fn race_upstreams(pkt: &[u8], upstreams: &[SocketAddr]) -> Option<Vec<u8>> {

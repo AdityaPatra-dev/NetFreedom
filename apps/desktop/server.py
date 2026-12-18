@@ -33,6 +33,11 @@ DIST_DIR = Path(__file__).resolve().parent / "dist"
 USER_BIN = Path(os.environ.get("HOME", "")) / ".local" / "bin"
 CIADPI_BIN = USER_BIN / "ciadpi" if (USER_BIN / "ciadpi").exists() else PROJECT_ROOT / "third_party" / "byedpi" / "ciadpi"
 SINGBOX_BIN = USER_BIN / "sing-box" if (USER_BIN / "sing-box").exists() else PROJECT_ROOT / "third_party" / "sing-box" / "linux" / "sing-box"
+NFQWS_BIN = (
+    USER_BIN / "nfqws"
+    if (USER_BIN / "nfqws").exists()
+    else (Path("/usr/local/bin/nfqws") if Path("/usr/local/bin/nfqws").exists() else PROJECT_ROOT / "third_party" / "zapret" / "nfqws")
+)
 
 CONFIG_DIR = Path(os.environ.get("HOME", "")) / ".config" / "netfreedom"
 SETTINGS_FILE = CONFIG_DIR / "settings.json"
@@ -413,6 +418,54 @@ def get_gnome_proxy_mode() -> str:
     return "none"
 
 
+def has_nfqws_capability() -> bool:
+    try:
+        if not NFQWS_BIN.exists():
+            return False
+        if os.geteuid() == 0:
+            return True
+        res = subprocess.run(["getcap", str(NFQWS_BIN)], capture_output=True, text=True)
+        return "cap_net_admin" in res.stdout and "cap_net_raw" in res.stdout
+    except Exception:
+        return False
+
+
+def _start_nfqws_with_nftables(fake_ttl: str = "4") -> bool:
+    """Starts bol-van/zapret nfqws + nftables NFQUEUE for raw-packet DPI bypass on Linux."""
+    if not has_nfqws_capability():
+        return False
+    nft_rules = (
+        "table inet netfreedom_dpi {\n"
+        "  chain postrouting {\n"
+        "    type filter hook postrouting priority mangle; policy accept;\n"
+        "    tcp dport { 80, 443, 5223 } ct original packets 1-6 queue num 200 bypass\n"
+        "  }\n"
+        "}\n"
+    )
+    subprocess.run(["nft", "delete", "table", "inet", "netfreedom_dpi"], capture_output=True)
+    res = subprocess.run(["nft", "-f", "-"], input=nft_rules, text=True, capture_output=True)
+    if res.returncode != 0:
+        return False
+    subprocess.Popen(
+        [
+            str(NFQWS_BIN),
+            "--qnum=200",
+            "--dpi-desync=fake,disorder2",
+            f"--dpi-desync-ttl={fake_ttl}",
+            "--dpi-desync-fooling=badsum,md5sig",
+            "--dpi-desync-repeats=6",
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    return True
+
+
+def _stop_nfqws():
+    subprocess.run(["pkill", "-9", "-x", "nfqws"], capture_output=True)
+    subprocess.run(["nft", "delete", "table", "inet", "netfreedom_dpi"], capture_output=True)
+
+
 def has_tun_capability() -> bool:
     try:
         if os.geteuid() == 0:
@@ -501,6 +554,7 @@ def fetch_egress_info():
 def _launch_engine(effective_mode: str, dpi_settings=None, stealth_node=None, dns_port: int = 5353):
     subprocess.run(["pkill", "-9", "-x", "ciadpi"], capture_output=True)
     subprocess.run(["pkill", "-9", "-x", "sing-box"], capture_output=True)
+    _stop_nfqws()
     time.sleep(0.1)
 
     temp_dir = Path("/tmp/NetFreedom")
@@ -659,6 +713,10 @@ def _launch_engine(effective_mode: str, dpi_settings=None, stealth_node=None, dn
             "-D",
         ]
         subprocess.run(cmd, check=True)
+
+        # If zapret nfqws is installed with cap_net_admin+cap_net_raw (or root),
+        # enable raw-packet NFQUEUE desync (handles strict Fastly/ISP DPI system-wide).
+        _start_nfqws_with_nftables(fake_ttl=fake_ttl)
 
         # If TUN capability (root or cap_net_admin on sing-box) is available,
         # also bridge system-wide non-proxy traffic through sing-box TUN -> ciadpi SOCKS5.
@@ -855,6 +913,7 @@ def stop_bypass():
             _redirect_dns_server.stop()
             _redirect_dns_server = None
         clear_system_proxy()
+        _stop_nfqws()
         subprocess.run(["pkill", "-9", "-x", "ciadpi"], capture_output=True)
         subprocess.run(["pkill", "-9", "-x", "sing-box"], capture_output=True)
 

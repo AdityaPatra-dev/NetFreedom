@@ -136,37 +136,112 @@ def build_redirect_answer(query: bytes, qend: int, qtype: int, redirect_ip: str 
     return bytes(resp)
 
 
-def race_upstreams(pkt: bytes, upstreams: Sequence[str], timeout_ms: int = 2000) -> Optional[bytes]:
-    """Sends a DNS query to all upstreams simultaneously and returns the first valid reply."""
-    if len(pkt) < 12 or not upstreams:
+def query_doh_parallel(
+    pkt: bytes,
+    doh_urls: Sequence[str] = (
+        "https://1.1.1.1/dns-query",
+        "https://8.8.8.8/dns-query",
+        "https://9.9.9.9/dns-query",
+    ),
+    timeout_s: float = 2.5,
+) -> Optional[bytes]:
+    """Races DNS-over-HTTPS (RFC 8484) endpoints over TCP 443 and returns the first valid reply."""
+    import concurrent.futures
+    import urllib.request
+
+    if len(pkt) < 12 or not doh_urls:
         return None
 
-    upstream_ips = set(upstreams)
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as u:
-        u.bind(("0.0.0.0", 0))
-        for _attempt in range(2):
-            for ip in upstreams:
-                try:
-                    u.sendto(pkt, (ip, 53))
-                except OSError:
-                    pass
-            deadline = time.monotonic() + (timeout_ms / 1000.0)
-            while True:
-                left = deadline - time.monotonic()
-                if left <= 0:
-                    break
-                ready, _, _ = select.select([u], [], [], left)
-                if not ready:
-                    break
-                try:
-                    rbuf, (rip, _rport) = u.recvfrom(4096)
-                except OSError:
-                    continue
-                if len(rbuf) < 12 or rbuf[0] != pkt[0] or rbuf[1] != pkt[1]:
-                    continue
-                if rip not in upstream_ips:
-                    continue
-                return rbuf
+    def _ask(url: str) -> Optional[bytes]:
+        try:
+            req = urllib.request.Request(
+                url,
+                data=pkt,
+                method="POST",
+                headers={
+                    "Content-Type": "application/dns-message",
+                    "Accept": "application/dns-message",
+                },
+            )
+            with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+                if resp.status == 200:
+                    data = resp.read()
+                    if len(data) >= 12 and data[0] == pkt[0] and data[1] == pkt[1]:
+                        return data
+        except Exception:
+            pass
+        return None
+
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=len(doh_urls))
+    futures = [pool.submit(_ask, u) for u in doh_urls]
+    try:
+        for fut in concurrent.futures.as_completed(futures, timeout=timeout_s + 0.5):
+            try:
+                res = fut.result()
+                if res is not None:
+                    pool.shutdown(wait=False, cancel_futures=True)
+                    return res
+            except Exception:
+                pass
+    except concurrent.futures.TimeoutError:
+        pass
+    pool.shutdown(wait=False, cancel_futures=True)
+    return None
+
+
+def race_upstreams(pkt: bytes, upstreams: Sequence[str], timeout_ms: int = 2000) -> Optional[bytes]:
+    """Races UDP-53 upstreams and DoH (TCP 443) in parallel, returning the first valid reply."""
+    import concurrent.futures
+
+    if len(pkt) < 12:
+        return None
+
+    def _race_udp() -> Optional[bytes]:
+        if not upstreams:
+            return None
+        upstream_ips = set(upstreams)
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as u:
+            u.bind(("0.0.0.0", 0))
+            for _attempt in range(2):
+                for ip in upstreams:
+                    try:
+                        u.sendto(pkt, (ip, 53))
+                    except OSError:
+                        pass
+                deadline = time.monotonic() + (timeout_ms / 1000.0)
+                while True:
+                    left = deadline - time.monotonic()
+                    if left <= 0:
+                        break
+                    ready, _, _ = select.select([u], [], [], left)
+                    if not ready:
+                        break
+                    try:
+                        rbuf, (rip, _rport) = u.recvfrom(4096)
+                    except OSError:
+                        continue
+                    if len(rbuf) < 12 or rbuf[0] != pkt[0] or rbuf[1] != pkt[1]:
+                        continue
+                    if rip not in upstream_ips:
+                        continue
+                    return rbuf
+        return None
+
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=2)
+    f_doh = pool.submit(query_doh_parallel, pkt)
+    f_udp = pool.submit(_race_udp)
+    try:
+        for fut in concurrent.futures.as_completed([f_doh, f_udp], timeout=(timeout_ms / 1000.0) + 1.0):
+            try:
+                res = fut.result()
+                if res is not None:
+                    pool.shutdown(wait=False, cancel_futures=True)
+                    return res
+            except Exception:
+                pass
+    except concurrent.futures.TimeoutError:
+        pass
+    pool.shutdown(wait=False, cancel_futures=True)
     return None
 
 
