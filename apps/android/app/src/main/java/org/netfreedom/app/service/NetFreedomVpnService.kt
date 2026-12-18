@@ -30,6 +30,7 @@ import java.io.IOException
 class NetFreedomVpnService : VpnService() {
 
     private var vpnInterface: ParcelFileDescriptor? = null
+    private var socksDnsBridge: LocalSocksDnsBridge? = null
     private var statsJob: Job? = null
     private val serviceScope = CoroutineScope(Dispatchers.IO)
 
@@ -159,7 +160,15 @@ class NetFreedomVpnService : VpnService() {
                     }
                 }
 
-                val socksPort = if (isDpiNeeded) 1080 else 1080
+                var socksPort = 1080
+                if (socksHost == "127.0.0.1" && dpiStarted) {
+                    socksDnsBridge?.stop()
+                    val bridge = LocalSocksDnsBridge(upstreamSocksHost = "127.0.0.1", upstreamSocksPort = 1080)
+                    if (bridge.start() && bridge.port > 0) {
+                        socksDnsBridge = bridge
+                        socksPort = bridge.port
+                    }
+                }
                 val configFile = NetFreedomNative.createHevConfig(
                     cacheDir = cacheDir,
                     socksHost = socksHost,
@@ -240,6 +249,8 @@ class NetFreedomVpnService : VpnService() {
 
         serviceScope.launch {
             NetFreedomNative.stopHevTunnel()
+            socksDnsBridge?.stop()
+            socksDnsBridge = null
             NetFreedomNative.stopByeDpi()
 
             try {

@@ -20,25 +20,32 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
         let rawMtu = defaults?.integer(forKey: "netfreedom_mtu") ?? 1420
         let mtu = rawMtu >= 1280 ? rawMtu : 1420
 
+        let splitPos = defaults?.string(forKey: "netfreedom_dpi_split_pos") ?? "1"
+        let useDisorder = defaults?.object(forKey: "netfreedom_dpi_disorder") as? Bool ?? true
+
         // Note: iOS currently runs native ByeDPI + HevSocks5Tunnel (Apple __APPLE__ build
         // supports -s, -d, -r, -o, -M, -K, -c; -f and -T are Linux/Windows-only in ByeDPI).
         activeMode = requestedMode
 
-        let byedpiArgs = [
+        var byedpiArgs = [
             "ciadpi",
             "-i", "127.0.0.1",
             "-p", String(localPort),
             "-c", "2048",
             "-K", "tls,http",
-            "-s", "1",
-            "-d", "1+s",
+            "-s", splitPos,
+        ]
+        if useDisorder {
+            byedpiArgs.append(contentsOf: ["-d", "1+s"])
+        }
+        byedpiArgs.append(contentsOf: [
             "-r", "1+s",
             "-A", "torst,redirect,ssl_err",
             "-s", "1+s",
             "-d", "2+s",
             "-A", "torst,redirect,ssl_err",
             "-o", "1"
-        ]
+        ])
         startByeDpiThread(args: byedpiArgs)
 
         guard waitForLocalPort(port: UInt16(localPort), timeoutMs: 1200) else {

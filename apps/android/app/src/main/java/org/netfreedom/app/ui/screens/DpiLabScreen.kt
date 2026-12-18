@@ -38,6 +38,12 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.net.HttpURLConnection
+import java.net.URL
+import androidx.compose.runtime.rememberCoroutineScope
 import org.netfreedom.app.data.DpiConfig
 import org.netfreedom.app.ui.theme.CyanPrimary
 import org.netfreedom.app.ui.theme.DarkCard
@@ -56,8 +62,11 @@ fun DpiLabScreen(
     var fakeTtl by remember { mutableFloatStateOf(currentConfig.fakeTtl.toFloat()) }
     var fakeSni by remember { mutableStateOf(currentConfig.fakeSni) }
     var splitHttp by remember { mutableStateOf(currentConfig.splitHttpReq) }
+    var autoDesync by remember { mutableStateOf(currentConfig.autoDesync) }
     var tfo by remember { mutableStateOf(currentConfig.tcpFastOpen) }
     var testResult by remember { mutableStateOf<String?>(null) }
+    var testingSites by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
 
     Column(
         modifier = Modifier
@@ -238,6 +247,22 @@ fun DpiLabScreen(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
+                        Text(text = "Multi-Group Auto-Desync", color = TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                        Text(text = "Fallback on reset/redirect/SSL error (-A)", color = TextMuted, fontSize = 11.sp)
+                    }
+                    Switch(
+                        checked = autoDesync,
+                        onCheckedChange = { autoDesync = it },
+                        colors = SwitchDefaults.colors(checkedThumbColor = CyanPrimary, checkedTrackColor = CyanPrimary.copy(alpha = 0.3f))
+                    )
+                }
+                Spacer(modifier = Modifier.height(12.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
                         Text(text = "TCP Fast Open (TFO)", color = TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.Bold)
                         Text(text = "Send data inside SYN packet (-F)", color = TextMuted, fontSize = 11.sp)
                     }
@@ -264,6 +289,7 @@ fun DpiLabScreen(
                         fakeTtl = fakeTtl.toInt(),
                         fakeSni = fakeSni,
                         splitHttpReq = splitHttp,
+                        autoDesync = autoDesync,
                         tcpFastOpen = tfo
                     )
                     onSaveConfig(updated)
@@ -274,6 +300,43 @@ fun DpiLabScreen(
                 modifier = Modifier.weight(1f)
             ) {
                 Text(text = "Apply Settings", color = Color.Black, fontWeight = FontWeight.Bold)
+            }
+
+            Button(
+                onClick = {
+                    if (!testingSites) {
+                        testingSites = true
+                        testResult = "Probing reddit.com, steampowered.com, discord.com, google.com..."
+                        scope.launch {
+                            val summary = withContext(Dispatchers.IO) {
+                                listOf(
+                                    "reddit" to "https://www.reddit.com/",
+                                    "steam" to "https://store.steampowered.com/",
+                                    "discord" to "https://discord.com/",
+                                    "google" to "https://www.google.com/"
+                                ).joinToString(" | ") { (name, url) ->
+                                    try {
+                                        val conn = (URL(url).openConnection() as HttpURLConnection).apply {
+                                            requestMethod = "HEAD"
+                                            connectTimeout = 4500
+                                            readTimeout = 4500
+                                        }
+                                        "$name: OK (${conn.responseCode})"
+                                    } catch (_: Exception) {
+                                        "$name: BLOCKED"
+                                    }
+                                }
+                            }
+                            testResult = summary
+                            testingSites = false
+                        }
+                    }
+                },
+                colors = ButtonDefaults.buttonColors(containerColor = DarkCardBorder),
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier.weight(1f)
+            ) {
+                Text(text = if (testingSites) "Testing..." else "Test Sites", color = TextPrimary, fontWeight = FontWeight.Bold)
             }
         }
 
