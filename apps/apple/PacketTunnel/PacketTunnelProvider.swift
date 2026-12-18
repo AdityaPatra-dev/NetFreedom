@@ -66,9 +66,25 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
         ipv4Settings.excludedRoutes = excluded
         settings.ipv4Settings = ipv4Settings
 
-        let dnsSettings = NEDNSSettings(servers: [dnsServer, "1.0.0.1"])
-        dnsSettings.matchDomains = [""]
-        settings.dnsSettings = dnsSettings
+        if #available(iOS 14.0, *) {
+            let dohSettings = NEDNSOverHTTPSSettings(servers: [dnsServer, "1.0.0.1", "8.8.8.8"])
+            let dohUrl: String
+            switch dnsServer {
+            case "8.8.8.8":
+                dohUrl = "https://8.8.8.8/dns-query"
+            case "9.9.9.9":
+                dohUrl = "https://9.9.9.9/dns-query"
+            default:
+                dohUrl = "https://1.1.1.1/dns-query"
+            }
+            dohSettings.serverURL = URL(string: dohUrl)
+            dohSettings.matchDomains = [""]
+            settings.dnsSettings = dohSettings
+        } else {
+            let dnsSettings = NEDNSSettings(servers: [dnsServer, "1.0.0.1"])
+            dnsSettings.matchDomains = [""]
+            settings.dnsSettings = dnsSettings
+        }
         settings.mtu = NSNumber(value: mtu)
 
         setTunnelNetworkSettings(settings) { [weak self] error in
