@@ -70,6 +70,19 @@ jobs:
         working-directory: apps/desktop
         run: npm run build
 
+      - name: Verify Python Desktop Backend
+        run: |
+          python3 -m py_compile apps/desktop/redirect_dns.py apps/desktop/server.py
+          python3 -c '
+          import sys
+          sys.path.insert(0, "apps/desktop")
+          from redirect_dns import matches_suffix, DISCORD_SUFFIXES, RIOT_SUFFIXES
+          assert matches_suffix("c-123.discord.media", DISCORD_SUFFIXES)
+          assert matches_suffix("assets.riotcdn.net", RIOT_SUFFIXES)
+          assert not matches_suffix("example.com", DISCORD_SUFFIXES)
+          print("CI_PYTHON_BACKEND_OK")
+          '
+
   # --------------------------------------------------------------------------
   # 3. Android Multi-ABI Build (Universal & Splits)
   # --------------------------------------------------------------------------

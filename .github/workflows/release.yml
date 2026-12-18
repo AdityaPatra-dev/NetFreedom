@@ -50,6 +50,8 @@ jobs:
           cp scripts/netfreedom-daemon.service "dist/${ARCHIVE_DIR}/"
           cp scripts/org.netfreedom.policy "dist/${ARCHIVE_DIR}/"
           cp scripts/install-linux.sh "dist/${ARCHIVE_DIR}/"
+          cp apps/desktop/server.py "dist/${ARCHIVE_DIR}/"
+          cp apps/desktop/redirect_dns.py "dist/${ARCHIVE_DIR}/"
           if [ -f third_party/sing-box/linux/sing-box ]; then
             cp third_party/sing-box/linux/sing-box "dist/${ARCHIVE_DIR}/"
           fi
