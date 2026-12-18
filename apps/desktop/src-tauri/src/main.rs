@@ -370,10 +370,9 @@ fn spawn_ciadpi_engine(
         "tls,http".to_string(),
         "-T".to_string(),
         "15".to_string(),
-        "-A".to_string(),
-        "torst,redirect,ssl_err".to_string(),
         "-u".to_string(),
         "300".to_string(),
+        // Group 1: configured/default split + fake
         "-s".to_string(),
         split_pos.to_string(),
         "-f".to_string(),
@@ -393,6 +392,17 @@ fn spawn_ciadpi_engine(
         args.push("1+s".to_string());
     }
 
+    // Fallback desync groups triggered automatically on torst/redirect/ssl_err
+    args.extend(
+        [
+            "-A", "torst,redirect,ssl_err", "-s", "1+s", "-d", "2+s",
+            "-A", "torst,redirect,ssl_err", "-f", "-1", "-t", "4", "-r", "1+s",
+            "-A", "torst,redirect,ssl_err", "-o", "1",
+        ]
+        .into_iter()
+        .map(String::from),
+    );
+
     let mut cmd = win_cmd(&ciadpi_bin);
     if let Some(parent) = ciadpi_bin.parent() {
         cmd.current_dir(parent);
@@ -409,23 +419,59 @@ fn spawn_ciadpi_engine(
 async fn spawn_best_goodbyedpi(
     gbdpi_bin: &PathBuf,
     temp_dir: &PathBuf,
+    mode_override: Option<&str>,
 ) -> Option<(std::process::Child, String)> {
     const FAKE_HEX: &str = "160301FFFF01FFFFFF0303594F5552204144564552544953454D454E542048455245202D202431302F6D6F000000000009000000050003000000";
     let presets: &[(&str, &[&str])] = &[
+        // NetUnblock v1.4.1 battle-tested modes (prioritized)
+        ("nu-mode1-native-rev", &["-5", "-e1", "--native-frag", "--reverse-frag", "--port", "5223"]),
+        ("nu-mode2-sni", &["-9", "--frag-by-sni", "--port", "5223"]),
+        ("nu-mode3-fake", &["-9", "--fake-gen=5", "--fake-from-hex=160301", "--port", "5223"]),
+        ("nu-mode4-basic", &["-9", "--port", "5223"]),
+        ("nu-mode5-ttl4", &["-5", "--set-ttl", "4", "-e1", "--native-frag", "--reverse-frag", "--port", "5223"]),
+        // Legacy NetFreedom fallback presets
         ("fake-hex-ttl3", &["-5", "-p", "-q", "-e", "1", "-f", "1", "--set-ttl", "3", "--fake-from-hex", FAKE_HEX]),
-        ("fake-hex-ttl2", &["-5", "-p", "-q", "-e", "1", "-f", "1", "--set-ttl", "2", "--fake-from-hex", FAKE_HEX]),
         ("fake-hex-ttl4", &["-5", "-p", "-q", "-e", "1", "-f", "1", "--set-ttl", "4", "--fake-from-hex", FAKE_HEX]),
         ("fake-hex-6", &["-6", "-p", "-q", "-e", "1", "-f", "1", "--fake-from-hex", FAKE_HEX]),
-        ("fake-hex-8", &["-8", "-p", "-q", "-e", "1", "-f", "1", "--fake-from-hex", FAKE_HEX]),
-        ("fake-hex-ttl3-gen1", &["-5", "-p", "-q", "-e", "1", "-f", "1", "--set-ttl", "3", "--fake-gen", "1", "--fake-from-hex", FAKE_HEX]),
-        ("fake-hex-5", &["-5", "-p", "-q", "-e", "1", "-f", "1", "--fake-gen", "5", "--fake-from-hex", FAKE_HEX]),
         ("fortinet-ttl3-sni", &["-5", "-p", "-q", "--frag-by-sni", "--set-ttl", "3", "--fake-with-sni", "www.google.com"]),
         ("fortinet-wrong-seq-sni", &["-6", "-p", "-q", "-e", "1", "-f", "1", "--frag-by-sni", "--fake-with-sni", "www.google.com"]),
-        ("preset-9-sni", &["-9", "-p", "--frag-by-sni"]),
-        ("preset-9-default", &["-9"]),
     ];
 
-    let preset_cache = temp_dir.join("gbdpi_preset_v2.txt");
+    if let Some(ov) = mode_override.map(str::trim).filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto")) {
+        let mapped = match ov {
+            "mode1" | "1" => "nu-mode1-native-rev",
+            "mode2" | "2" => "nu-mode2-sni",
+            "mode3" | "3" => "nu-mode3-fake",
+            "mode4" | "4" => "nu-mode4-basic",
+            "mode5" | "5" => "nu-mode5-ttl4",
+            other => other,
+        };
+        if let Some((name, args)) = presets.iter().find(|(n, _)| *n == mapped) {
+            let _ = win_cmd("taskkill")
+                .args(&["/F", "/IM", "goodbyedpi.exe"])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+            let mut cmd = win_cmd(gbdpi_bin);
+            if let Some(parent) = gbdpi_bin.parent() {
+                cmd.current_dir(parent);
+            }
+            if let Ok(mut child) = cmd
+                .args(*args)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+            {
+                tokio::time::sleep(tokio::time::Duration::from_millis(250)).await;
+                if matches!(child.try_wait(), Ok(None)) {
+                    return Some((child, format!("{} (manual)", name)));
+                }
+            }
+        }
+    }
+
+    let preset_cache = temp_dir.join("gbdpi_preset_v3.txt");
     let cached_name = std::fs::read_to_string(&preset_cache)
         .ok()
         .map(|s| s.trim().to_string());
@@ -476,29 +522,37 @@ async fn spawn_best_goodbyedpi(
             continue;
         }
 
-        let (epic_res, steam_res, thunder_res, google_res) = tokio::join!(
+        let (discord_res, reddit_res, epic_res, steam_res, thunder_res, google_res) = tokio::join!(
+            client.head("https://discord.com").send(),
+            client.head("https://www.reddit.com").send(),
             client.head("https://account-public-service-prod.ol.epicgames.com/account/api/version").send(),
             client.head("https://store.steampowered.com").send(),
             client.head("https://en-thunderscans.com").send(),
             client.head("https://www.google.com").send(),
         );
+        let discord_ok = discord_res.is_ok();
+        let reddit_ok = reddit_res.is_ok();
         let epic_ok = epic_res.is_ok();
         let steam_ok = steam_res.is_ok();
         let thunder_ok = thunder_res.is_ok();
         let google_ok = google_res.is_ok();
 
         let label = format!(
-            "{} (epic={} steam={} thunder={} google={})",
-            name, epic_ok, steam_ok, thunder_ok, google_ok
+            "{} (discord={} reddit={} epic={} steam={} thunder={} google={})",
+            name, discord_ok, reddit_ok, epic_ok, steam_ok, thunder_ok, google_ok
         );
 
-        if epic_ok && steam_ok && thunder_ok && google_ok {
+        if discord_ok && reddit_ok && epic_ok && steam_ok && thunder_ok && google_ok {
             let _ = std::fs::write(&preset_cache, name);
             return Some((child, label));
         }
 
         if google_ok {
-            let score = (epic_ok as u8) + (steam_ok as u8) + (thunder_ok as u8);
+            let score = (discord_ok as u8)
+                + (reddit_ok as u8)
+                + (epic_ok as u8)
+                + (steam_ok as u8)
+                + (thunder_ok as u8);
             let is_better = best_preset.as_ref().is_none_or(|(best_score, _, _, _)| score > *best_score);
             if is_better {
                 best_preset = Some((score, name, args, label));
@@ -515,7 +569,11 @@ async fn spawn_best_goodbyedpi(
 
     let (fb_name, fb_args, fb_label) = match best_preset {
         Some((_, name, args, label)) => (Some(name), args, label),
-        None => (None, &["-5", "-p", "-q"][..], "preset-5-safe".to_string()),
+        None => (
+            Some("nu-mode1-native-rev"),
+            &["-5", "-e1", "--native-frag", "--reverse-frag", "--port", "5223"][..],
+            "nu-mode1-native-rev (fallback)".to_string(),
+        ),
     };
     let mut cmd = win_cmd(gbdpi_bin);
     if let Some(parent) = gbdpi_bin.parent() {
@@ -712,6 +770,17 @@ pub struct DpiSettingsInput {
     pub disorder: Option<bool>,
     pub fake_rst: Option<bool>,
     pub local_port: Option<u16>,
+    pub dpi_mode: Option<String>,
+    pub discord_fix: Option<bool>,
+    pub riot_fix: Option<bool>,
+}
+
+#[derive(Serialize, Debug, Clone)]
+pub struct SiteTestResult {
+    pub host: String,
+    pub ok: bool,
+    pub status: String,
+    pub latency_ms: u64,
 }
 
 struct TelemetryTracker {
@@ -723,6 +792,8 @@ struct TelemetryTracker {
 }
 
 static TELEMETRY: Mutex<Option<TelemetryTracker>> = Mutex::new(None);
+#[cfg(target_os = "windows")]
+static REDIRECT_DNS: Mutex<Option<netfreedom_dns::RedirectDnsServer>> = Mutex::new(None);
 
 #[tauri::command]
 fn get_connection_status() -> ConnectionStatus {
@@ -1056,6 +1127,9 @@ async fn connect_profile(
     let disorder = dpi_settings.as_ref().and_then(|s| s.disorder).unwrap_or(false);
     let fake_rst = dpi_settings.as_ref().and_then(|s| s.fake_rst).unwrap_or(false);
     let local_port = dpi_settings.as_ref().and_then(|s| s.local_port).unwrap_or(1080);
+    let dpi_mode = dpi_settings.as_ref().and_then(|s| s.dpi_mode.clone());
+    let discord_fix = dpi_settings.as_ref().and_then(|s| s.discord_fix).unwrap_or(true);
+    let riot_fix = dpi_settings.as_ref().and_then(|s| s.riot_fix).unwrap_or(true);
 
     let temp_dir = std::env::temp_dir().join("NetFreedom");
     let _ = std::fs::create_dir_all(&temp_dir);
@@ -1294,7 +1368,7 @@ async fn connect_profile(
             let mut gbdpi_selected: Option<(std::process::Child, String)> = None;
             if has_admin {
                 if let Some(gbdpi_bin) = find_goodbyedpi_binary() {
-                    gbdpi_selected = spawn_best_goodbyedpi(&gbdpi_bin, &temp_dir).await;
+                    gbdpi_selected = spawn_best_goodbyedpi(&gbdpi_bin, &temp_dir, dpi_mode.as_deref()).await;
                 }
             }
 
@@ -1434,6 +1508,48 @@ async fn connect_profile(
                 let _ = netfreedom_dns::apply_windows_nrpt(dns_servers);
             } else {
                 discord_route = apply_discord_hosts_if_needed().await;
+
+                // Stop any previous local redirect DNS and restore stale backup if present
+                if let Ok(mut guard) = REDIRECT_DNS.lock() {
+                    if let Some(mut old_srv) = guard.take() {
+                        old_srv.stop();
+                    }
+                }
+                let dns_backup_path = temp_dir.join("dns_backup.json");
+                netfreedom_dns::redirect_dns::windows_dns::restore_windows_redirect_dns(&dns_backup_path);
+
+                let adapter_upstreams =
+                    netfreedom_dns::redirect_dns::windows_dns::apply_windows_redirect_dns(&dns_backup_path);
+                let mut upstreams: Vec<std::net::SocketAddr> = adapter_upstreams
+                    .into_iter()
+                    .filter_map(|ip| ip.parse::<std::net::IpAddr>().ok())
+                    .map(|ip| std::net::SocketAddr::new(ip, 53))
+                    .collect();
+                for fallback in ["8.8.8.8:53", "1.1.1.1:53"] {
+                    if let Ok(addr) = fallback.parse::<std::net::SocketAddr>() {
+                        if !upstreams.contains(&addr) {
+                            upstreams.push(addr);
+                        }
+                    }
+                }
+
+                let dns_cfg = netfreedom_dns::RedirectDnsConfig {
+                    discord_fix,
+                    riot_fix,
+                    upstreams,
+                    ..Default::default()
+                };
+                match netfreedom_dns::RedirectDnsServer::start(dns_cfg).await {
+                    Ok(srv) => {
+                        if let Ok(mut guard) = REDIRECT_DNS.lock() {
+                            *guard = Some(srv);
+                        }
+                    }
+                    Err(_) => {
+                        // Port 53 busy or unavailable; restore adapter DNS so internet stays up
+                        netfreedom_dns::redirect_dns::windows_dns::restore_windows_redirect_dns(&dns_backup_path);
+                    }
+                }
             }
         }
 
@@ -1457,6 +1573,62 @@ async fn connect_profile(
     }
 
     Ok(format!("Connected via mode: {}", mode))
+}
+
+#[tauri::command]
+async fn test_blocked_sites() -> Result<Vec<SiteTestResult>, String> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_millis(6000))
+        .user_agent("Mozilla/5.0 NetFreedom")
+        .build()
+        .map_err(|e| format!("HTTP client error: {}", e))?;
+
+    let targets = [
+        ("reddit.com", "https://www.reddit.com/"),
+        ("steampowered.com", "https://store.steampowered.com/"),
+        ("discord.com", "https://discord.com/"),
+        ("google.com", "https://www.google.com/"),
+    ];
+
+    let mut results = Vec::with_capacity(targets.len());
+    let probes = targets.iter().map(|&(host, url)| {
+        let c = client.clone();
+        async move {
+            let start = Instant::now();
+            match c.head(url).send().await {
+                Ok(resp) => SiteTestResult {
+                    host: host.to_string(),
+                    ok: true,
+                    status: format!("OK ({})", resp.status().as_u16()),
+                    latency_ms: start.elapsed().as_millis() as u64,
+                },
+                Err(e) => SiteTestResult {
+                    host: host.to_string(),
+                    ok: false,
+                    status: format!("BLOCKED ({})", if e.is_timeout() { "timeout" } else { "error" }),
+                    latency_ms: start.elapsed().as_millis() as u64,
+                },
+            }
+        }
+    });
+
+    let joined = futures_util_or_join_all(probes).await;
+    results.extend(joined);
+    Ok(results)
+}
+
+async fn futures_util_or_join_all<F>(futs: impl IntoIterator<Item = F>) -> Vec<SiteTestResult>
+where
+    F: std::future::Future<Output = SiteTestResult> + Send + 'static,
+{
+    let handles: Vec<_> = futs.into_iter().map(tokio::spawn).collect();
+    let mut out = Vec::with_capacity(handles.len());
+    for h in handles {
+        if let Ok(item) = h.await {
+            out.push(item);
+        }
+    }
+    out
 }
 
 #[tauri::command]
@@ -1516,7 +1688,14 @@ async fn disconnect_profile() -> Result<String, String> {
             .stderr(std::process::Stdio::null())
             .status();
 
-        // 4. Remove Windows WFP Kill Switch, NRPT DNS rules, and Discord hosts override
+        // 4. Remove Windows WFP Kill Switch, NRPT DNS rules, local redirect DNS, and Discord hosts override
+        if let Ok(mut guard) = REDIRECT_DNS.lock() {
+            if let Some(mut srv) = guard.take() {
+                srv.stop();
+            }
+        }
+        let dns_backup_path = std::env::temp_dir().join("NetFreedom").join("dns_backup.json");
+        netfreedom_dns::redirect_dns::windows_dns::restore_windows_redirect_dns(&dns_backup_path);
         let _ = netfreedom_security::remove_windows_wfp_killswitch();
         let _ = netfreedom_dns::remove_windows_nrpt();
         remove_discord_hosts_override();
@@ -1642,6 +1821,7 @@ fn main() {
             run_diagnostics,
             connect_profile,
             disconnect_profile,
+            test_blocked_sites,
             get_user_settings,
             save_user_settings,
             get_stealth_node,

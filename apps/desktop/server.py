@@ -13,6 +13,8 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
+from redirect_dns import RedirectDnsServer, matches_suffix, DISCORD_SUFFIXES, RIOT_SUFFIXES
+
 UI_PORT = 1420
 HTTP_PROXY_PORT = 1081
 SOCKS_PORT = 1080
@@ -35,6 +37,7 @@ _desired_connected = False
 _active_mode = "dpi_desync"
 _active_dpi_settings = None
 _active_stealth_node = None
+_redirect_dns_server = None
 
 _cached_egress = {"ip": None, "country": None, "colo": None, "ts": 0, "fetching": False}
 _cached_latency_ms = 38.5
@@ -271,6 +274,11 @@ def run_http_to_socks_bridge():
                     rel_path += "?" + parsed.query
                 rest = req.split(b"\r\n", 1)[1] if b"\r\n" in req else b""
                 initial_payload = f"{method} {rel_path} {parts[2] if len(parts) > 2 else 'HTTP/1.1'}\r\n".encode("utf-8") + rest
+
+            # Redirect Discord / Riot CDN hostnames to unblocked Cloudflare edge IP
+            # before handing off to SOCKS5 (avoids ISP DNS poisoning on browsers).
+            if matches_suffix(host, DISCORD_SUFFIXES) or matches_suffix(host, RIOT_SUFFIXES):
+                host = "104.16.0.1"
 
             s_reader, s_writer = await asyncio.wait_for(
                 asyncio.open_connection("127.0.0.1", SOCKS_PORT), timeout=8.0
@@ -600,14 +608,82 @@ def _launch_engine(effective_mode: str, dpi_settings=None, stealth_node=None):
             "-c", "4096",
             "-K", "tls,http",
             "-T", "15",
-            "-A", "torst,redirect,ssl_err",
             "-u", "300",
+            # Group 1: primary split + fake
             "-s", split_pos,
             "-f", "-1",
             "-t", fake_ttl,
+            # Group 2: SNI split + reverse disorder
+            "-A", "torst,redirect,ssl_err",
+            "-s", "1+s",
+            "-d", "2+s",
+            # Group 3: fixed TTL=4 fake + TLS record split
+            "-A", "torst,redirect,ssl_err",
+            "-f", "-1",
+            "-t", "4",
+            "-r", "1+s",
+            # Group 4: OOB split fallback
+            "-A", "torst,redirect,ssl_err",
+            "-o", "1",
             "-D",
         ]
         subprocess.run(cmd, check=True)
+
+        # If TUN capability (root or cap_net_admin on sing-box) is available,
+        # also bridge system-wide non-proxy traffic through sing-box TUN -> ciadpi SOCKS5.
+        if use_tun and SINGBOX_BIN.exists():
+            local_dns_port = 53 if os.geteuid() == 0 else 5353
+            tun_conf = {
+                "log": {"level": "warn"},
+                "dns": {
+                    "servers": [
+                        {
+                            "type": "udp",
+                            "tag": "local-redirect-dns",
+                            "server": "127.0.0.1",
+                            "server_port": local_dns_port,
+                            "detour": "direct-out",
+                        }
+                    ]
+                },
+                "inbounds": [
+                    {
+                        "type": "tun",
+                        "tag": "tun-in",
+                        "interface_name": "netfreedom0",
+                        "address": ["172.19.0.1/30"],
+                        "mtu": mtu_val,
+                        "auto_route": True,
+                        "strict_route": True,
+                        "stack": "system",
+                    }
+                ],
+                "outbounds": [
+                    {
+                        "type": "socks",
+                        "tag": "byedpi-out",
+                        "server": "127.0.0.1",
+                        "server_port": SOCKS_PORT,
+                        "version": "5",
+                    },
+                    {"type": "direct", "tag": "direct-out"},
+                ],
+                "route": {
+                    "auto_detect_interface": True,
+                    "final": "byedpi-out",
+                    "rules": [
+                        {"protocol": "dns", "action": "hijack-dns"},
+                        {"ip_is_private": True, "outbound": "direct-out"},
+                    ],
+                },
+            }
+            tun_conf_file = temp_dir / "singbox_byedpi_tun.json"
+            tun_conf_file.write_text(json.dumps(tun_conf, indent=2), encoding="utf-8")
+            subprocess.Popen(
+                [str(SINGBOX_BIN), "run", "-c", str(tun_conf_file)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
 
 
 def set_system_proxy():
@@ -666,7 +742,7 @@ def clear_system_proxy():
 
 
 def start_bypass(mode="auto_pilot", dpi_settings=None, stealth_node=None):
-    global _bridge_running, _desired_connected, _active_mode, _active_dpi_settings, _active_stealth_node
+    global _bridge_running, _desired_connected, _active_mode, _active_dpi_settings, _active_stealth_node, _redirect_dns_server
 
     effective_mode = mode
     if mode == "auto_pilot":
@@ -699,6 +775,21 @@ def start_bypass(mode="auto_pilot", dpi_settings=None, stealth_node=None):
         _active_stealth_node = stealth_node
         _desired_connected = True
 
+        if effective_mode == "dpi_desync":
+            if _redirect_dns_server is not None:
+                _redirect_dns_server.stop()
+            discord_fix = True if not dpi_settings else bool(dpi_settings.get("discord_fix", True))
+            riot_fix = True if not dpi_settings else bool(dpi_settings.get("riot_fix", True))
+            dns_srv = RedirectDnsServer(
+                bind_ip="127.0.0.1",
+                port=53 if os.geteuid() == 0 else 5353,
+                discord_fix=discord_fix,
+                riot_fix=riot_fix,
+                upstreams=[get_dns_server_from_settings(), "8.8.8.8", "1.1.1.1"],
+            )
+            if dns_srv.start():
+                _redirect_dns_server = dns_srv
+
     if not _bridge_running:
         t = threading.Thread(target=run_http_to_socks_bridge, daemon=True)
         t.start()
@@ -708,10 +799,13 @@ def start_bypass(mode="auto_pilot", dpi_settings=None, stealth_node=None):
 
 
 def stop_bypass():
-    global _desired_connected, _active_mode
+    global _desired_connected, _active_mode, _redirect_dns_server
     with _state_lock:
         _desired_connected = False
         _active_mode = None
+        if _redirect_dns_server is not None:
+            _redirect_dns_server.stop()
+            _redirect_dns_server = None
         clear_system_proxy()
         subprocess.run(["pkill", "-9", "-x", "ciadpi"], capture_output=True)
         subprocess.run(["pkill", "-9", "-x", "sing-box"], capture_output=True)
@@ -754,6 +848,49 @@ def watchdog_loop():
                     print(f"[-] Watchdog restart failed: {e}")
 
 
+def test_blocked_sites():
+    """Tests connectivity to commonly blocked sites through the active proxy (or direct)."""
+    import concurrent.futures
+
+    urls = [
+        ("reddit.com", "https://www.reddit.com/"),
+        ("steampowered.com", "https://store.steampowered.com/"),
+        ("discord.com", "https://discord.com/"),
+        ("google.com", "https://www.google.com/"),
+    ]
+    use_proxy = is_ciadpi_running() or is_singbox_running()
+    opener = (
+        urllib.request.build_opener(
+            urllib.request.ProxyHandler(
+                {
+                    "http": f"http://127.0.0.1:{HTTP_PROXY_PORT}",
+                    "https": f"http://127.0.0.1:{HTTP_PROXY_PORT}",
+                }
+            )
+        )
+        if use_proxy
+        else urllib.request.build_opener()
+    )
+
+    def _probe(item):
+        host, url = item
+        t0 = time.monotonic()
+        try:
+            req = urllib.request.Request(url, method="HEAD", headers={"User-Agent": "Mozilla/5.0 NetFreedom"})
+            with opener.open(req, timeout=6.0) as resp:
+                ms = round((time.monotonic() - t0) * 1000)
+                return {"host": host, "ok": True, "status": f"OK ({resp.status})", "latency_ms": ms}
+        except urllib.error.HTTPError as err:
+            ms = round((time.monotonic() - t0) * 1000)
+            return {"host": host, "ok": True, "status": f"OK ({err.code})", "latency_ms": ms}
+        except Exception as exc:
+            ms = round((time.monotonic() - t0) * 1000)
+            return {"host": host, "ok": False, "status": f"BLOCKED ({type(exc).__name__})", "latency_ms": ms}
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        return list(pool.map(_probe, urls))
+
+
 class ReusableThreadingHTTPServer(http.server.ThreadingHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
@@ -790,6 +927,10 @@ class NetFreedomHandler(http.server.SimpleHTTPRequestHandler):
                 "socks_port": SOCKS_PORT,
                 "http_port": HTTP_PROXY_PORT,
             })
+            return
+
+        elif self.path == "/api/test-sites":
+            self._send_json(200, {"results": test_blocked_sites()})
             return
 
         elif self.path == "/api/metrics":
