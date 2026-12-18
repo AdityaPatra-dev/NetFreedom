@@ -25,6 +25,9 @@ export function App() {
     disorder: false,
     fake_rst: false,
     local_port: 1080,
+    dpi_mode: 'auto',
+    discord_fix: true,
+    riot_fix: true,
   });
 
   const [metrics, setMetrics] = useState<HealthMetrics>({

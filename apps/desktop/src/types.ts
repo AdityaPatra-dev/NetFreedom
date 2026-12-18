@@ -35,6 +35,16 @@ export interface DpiSettings {
   disorder: boolean;
   fake_rst: boolean;
   local_port: number;
+  dpi_mode?: string;
+  discord_fix?: boolean;
+  riot_fix?: boolean;
+}
+
+export interface SiteTestResult {
+  host: string;
+  ok: boolean;
+  status: string;
+  latency_ms: number;
 }
 
 export interface StealthNodeConfig {
