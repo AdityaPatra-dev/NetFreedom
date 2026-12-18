@@ -9,7 +9,11 @@ data class DpiConfig(
     val ttlModifier: Int = -1,
     val tcpFastOpen: Boolean = false
 ) {
-    fun toCliArgs(listenIp: String = "127.0.0.1", listenPort: Int = 1080): List<String> {
+    fun toCliArgs(
+        listenIp: String = "127.0.0.1",
+        listenPort: Int = 1080,
+        disableFakeTtl: Boolean = false
+    ): List<String> {
         val args = mutableListOf(
             "-i", listenIp,
             "-p", listenPort.toString(),
@@ -23,26 +27,36 @@ data class DpiConfig(
             args.add("-s")
             args.add(splitPos)
         }
-        if (ttlModifier != 0) {
+        if (!disableFakeTtl && ttlModifier != 0) {
             args.add("-f")
             args.add(ttlModifier.toString())
+            if (fakeTtl > 0) {
+                args.add("-t")
+                args.add(fakeTtl.toString())
+            }
         }
-        if (fakeTtl > 0) {
-            args.add("-t")
-            args.add(fakeTtl.toString())
-        }
-        if (fakeSni.isNotEmpty() && ttlModifier == 0) {
+        if (disableFakeTtl || (fakeSni.isNotEmpty() && ttlModifier == 0)) {
             args.add("-d")
             args.add("1+s")
         }
         if (autoDesync) {
-            args.addAll(
-                listOf(
-                    "-A", "torst,redirect,ssl_err", "-s", "1+s", "-d", "2+s",
-                    "-A", "torst,redirect,ssl_err", "-f", "-1", "-t", "4", "-r", "1+s",
-                    "-A", "torst,redirect,ssl_err", "-o", "1"
+            if (disableFakeTtl) {
+                args.addAll(
+                    listOf(
+                        "-A", "torst,redirect,ssl_err", "-s", "1+s", "-d", "2+s",
+                        "-A", "torst,redirect,ssl_err", "-r", "1+s",
+                        "-A", "torst,redirect,ssl_err", "-o", "1"
+                    )
                 )
-            )
+            } else {
+                args.addAll(
+                    listOf(
+                        "-A", "torst,redirect,ssl_err", "-s", "1+s", "-d", "2+s",
+                        "-A", "torst,redirect,ssl_err", "-f", "-1", "-t", "4", "-r", "1+s",
+                        "-A", "torst,redirect,ssl_err", "-o", "1"
+                    )
+                )
+            }
         }
         if (tcpFastOpen) {
             args.add("-F")

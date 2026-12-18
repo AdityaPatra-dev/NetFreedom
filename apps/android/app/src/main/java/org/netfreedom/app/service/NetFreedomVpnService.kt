@@ -98,6 +98,29 @@ class NetFreedomVpnService : VpnService() {
                 // 1. Ensure backing proxy engine is started so hev-socks5-tunnel never points to a dead port
                 val isDpiNeeded = true
 
+                val isEmulator = Build.FINGERPRINT.startsWith("generic")
+                    || Build.FINGERPRINT.startsWith("unknown")
+                    || Build.MODEL.contains("google_sdk")
+                    || Build.MODEL.contains("Emulator")
+                    || Build.MODEL.contains("Android SDK built for x86")
+                    || Build.HARDWARE.contains("goldfish")
+                    || Build.HARDWARE.contains("ranchu")
+
+                var socksHost = "127.0.0.1"
+                var hostByeDpiAvailable = false
+                if (isEmulator && isDpiNeeded) {
+                    try {
+                        java.net.Socket().use { s ->
+                            s.connect(java.net.InetSocketAddress("10.0.2.2", 1080), 600)
+                            socksHost = "10.0.2.2"
+                            hostByeDpiAvailable = true
+                            Log.i(TAG, "Android Emulator detected: bridging to host ByeDPI engine at 10.0.2.2:1080")
+                        }
+                    } catch (_: Exception) {
+                        Log.i(TAG, "Android Emulator: host 10.0.2.2:1080 unreachable, using local daemon without fake TTL")
+                    }
+                }
+
                 val profile = when (mode) {
                     ConnectivityMode.STEALTH_TUNNEL -> NetworkProfile.DEFAULT_STEALTH_TUNNEL
                     ConnectivityMode.BYEDPI -> NetworkProfile.DEFAULT_BYEDPI
@@ -105,10 +128,17 @@ class NetFreedomVpnService : VpnService() {
                     ConnectivityMode.WARP -> NetworkProfile.DEFAULT_WARP
                     else -> NetworkProfile.DEFAULT_AUTO
                 }
-                val args = profile.dpiConfig.toCliArgs()
-                val dpiStarted = NetFreedomNative.startByeDpi(applicationContext, args)
-                if (!dpiStarted) {
-                    Log.w(TAG, "ByeDPI engine failed to start on this architecture")
+                val dpiStarted = if (hostByeDpiAvailable) {
+                    true
+                } else {
+                    // In QEMU emulator, user-mode slirp strips IP_TTL so fake packets reach the server
+                    // and corrupt TLS handshakes; disable -f fake TTL packets when running inside emulator.
+                    val args = profile.dpiConfig.toCliArgs(disableFakeTtl = isEmulator)
+                    val ok = NetFreedomNative.startByeDpi(applicationContext, args)
+                    if (!ok) {
+                        Log.w(TAG, "ByeDPI engine failed to start on this architecture")
+                    }
+                    ok
                 }
 
                 // 2. Establish Android VpnService TUN
@@ -136,36 +166,13 @@ class NetFreedomVpnService : VpnService() {
                 vpnInterface = pfd
 
                 // 3. Generate hev-socks5-tunnel config
-                val isEmulator = Build.FINGERPRINT.startsWith("generic")
-                    || Build.FINGERPRINT.startsWith("unknown")
-                    || Build.MODEL.contains("google_sdk")
-                    || Build.MODEL.contains("Emulator")
-                    || Build.MODEL.contains("Android SDK built for x86")
-                    || Build.HARDWARE.contains("goldfish")
-                    || Build.HARDWARE.contains("ranchu")
-
-                var socksHost = "127.0.0.1"
-                if (isEmulator && isDpiNeeded) {
-                    // In QEMU emulator, guest IP_TTL is stripped by user-mode slirp, causing fake packet
-                    // to reach Cloudflare / target servers directly and trigger TLS decode error (562).
-                    // If host ByeDPI proxy is running on 10.0.2.2:1080, route through it to preserve raw TTL desync.
-                    try {
-                        java.net.Socket().use { s ->
-                            s.connect(java.net.InetSocketAddress("10.0.2.2", 1080), 600)
-                            socksHost = "10.0.2.2"
-                            Log.i(TAG, "Android Emulator detected: bridging to host ByeDPI engine at 10.0.2.2:1080")
-                        }
-                    } catch (e: Exception) {
-                        Log.i(TAG, "Android Emulator: host 10.0.2.2:1080 unreachable, using local daemon at 127.0.0.1")
-                    }
-                }
-
                 var socksPort = 1080
-                if (socksHost == "127.0.0.1" && dpiStarted) {
+                if (dpiStarted) {
                     socksDnsBridge?.stop()
-                    val bridge = LocalSocksDnsBridge(upstreamSocksHost = "127.0.0.1", upstreamSocksPort = 1080)
+                    val bridge = LocalSocksDnsBridge(upstreamSocksHost = socksHost, upstreamSocksPort = 1080)
                     if (bridge.start() && bridge.port > 0) {
                         socksDnsBridge = bridge
+                        socksHost = "127.0.0.1"
                         socksPort = bridge.port
                     }
                 }
