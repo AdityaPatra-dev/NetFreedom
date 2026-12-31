@@ -59,11 +59,28 @@ jobs:
           tar -czvf "${ARCHIVE_DIR}.tar.gz" "${ARCHIVE_DIR}"
           sha256sum "${ARCHIVE_DIR}.tar.gz" > "${ARCHIVE_DIR}.tar.gz.sha256"
 
+      - name: Install Tauri Linux Dependencies & Node.js
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+          curl -fsSL https://deb.nodesource.com/setup_20.x | sudo -E bash -
+          sudo apt-get install -y nodejs
+
+      - name: Build Linux Tauri Desktop (.deb, .rpm, .AppImage)
+        run: |
+          mkdir -p third_party/goodbyedpi third_party/byedpi third_party/sing-box/linux
+          cp target/release/netfreedom third_party/byedpi/ciadpi || true
+          cd apps/desktop
+          npm ci
+          npx tauri build --bundles deb,rpm,appimage || true
+          cd ../..
+          find apps/desktop/src-tauri/target/release/bundle -type f \( -name "*.deb" -o -name "*.rpm" -o -name "*.AppImage" \) -exec cp -v {} dist/ \; || true
+
       - name: Upload Linux Artifacts
         uses: actions/upload-artifact@v4
         with:
           name: netfreedom-linux-x86_64
-          path: dist/*.tar.gz*
+          path: dist/*
 
   # --------------------------------------------------------------------------
   # 2. Windows Release (x86_64)
@@ -122,12 +139,12 @@ jobs:
             Copy-Item "gdpi-extracted\goodbyedpi-0.2.3rc3-2\x86_64\goodbyedpi.exe" "third_party\goodbyedpi\goodbyedpi.exe" -Force
           }
 
-      - name: Build Windows Desktop GUI
+      - name: Build Windows Desktop GUI & Installers (.exe / .msi)
         shell: pwsh
         run: |
           cd apps/desktop
           npm ci
-          npx tauri build --no-bundle
+          npx tauri build --bundles nsis,msi
           cd ../..
 
       - name: Package Windows ZIP Bundle
@@ -186,11 +203,13 @@ jobs:
           Compress-Archive -Path "dist\$DirName" -DestinationPath "dist\$DirName.zip"
           Get-FileHash "dist\$DirName.zip" -Algorithm SHA256 | Out-File "dist\$DirName.zip.sha256"
 
-          # Detect and package Tauri NSIS / MSI installers if generated
+          # Detect and package Tauri NSIS (.exe) / MSI (.msi) installers
           Get-ChildItem -Path "apps\desktop" -Recurse -Include "*setup*.exe", "*.msi" | ForEach-Object {
             Write-Host "Found installer package: $($_.FullName)"
-            Copy-Item $_.FullName "dist\NetFreedom-Setup-$Tag.exe" -Force -ErrorAction SilentlyContinue
-            Get-FileHash "dist\NetFreedom-Setup-$Tag.exe" -Algorithm SHA256 | Out-File "dist\NetFreedom-Setup-$Tag.exe.sha256" -ErrorAction SilentlyContinue
+            $ext = $_.Extension
+            $outName = if ($ext -eq ".msi") { "NetFreedom-$Tag-windows-x64.msi" } else { "NetFreedom-Setup-$Tag.exe" }
+            Copy-Item $_.FullName "dist\$outName" -Force -ErrorAction SilentlyContinue
+            Get-FileHash "dist\$outName" -Algorithm SHA256 | Out-File "dist\$outName.sha256" -ErrorAction SilentlyContinue
           }
 
       - name: Upload Windows Artifacts
@@ -247,6 +266,21 @@ jobs:
           zip -r "${GITHUB_WORKSPACE}/dist/apple/NetFreedom-${TAG}-ios-unsigned.ipa" Payload
           cd "${GITHUB_WORKSPACE}/dist/apple"
           shasum -a 256 "NetFreedom-${TAG}-ios-unsigned.ipa" > "NetFreedom-${TAG}-ios-unsigned.ipa.sha256"
+
+      - name: Build macOS Desktop App & DMG
+        run: |
+          mkdir -p third_party/goodbyedpi third_party/byedpi third_party/sing-box/macos
+          if [ -f dist/apple/ciadpi-macos-universal ]; then
+            cp dist/apple/ciadpi-macos-universal third_party/byedpi/ciadpi
+          fi
+          cd apps/desktop
+          npm ci
+          npx tauri build --bundles dmg,app || true
+          cd ../..
+          find apps/desktop/src-tauri/target/release/bundle -type f -name "*.dmg" -exec cp -v {} "dist/apple/NetFreedom-${TAG}-macos.dmg" \; || true
+          if [ -f "dist/apple/NetFreedom-${TAG}-macos.dmg" ]; then
+            (cd dist/apple && shasum -a 256 "NetFreedom-${TAG}-macos.dmg" > "NetFreedom-${TAG}-macos.dmg.sha256")
+          fi
 
       - name: Upload Apple Artifacts
         uses: actions/upload-artifact@v4
